@@ -98,6 +98,21 @@ export function initTopbar() {
             -webkit-app-region: no-drag !important;
             app-region: no-drag !important;
         }
+
+        /* 消除顶栏右侧浮动集群 (toggle-aux-sidebar 外层) 原生自带的 --shell-canvas 黑底与左侧渐隐黑边 (right-cluster-fade) */
+        :is(
+            div:has(> button[data-testid="toggle-aux-sidebar"]),
+            .agy-inset-shell > div.absolute [class*="shell-canvas"],
+            [data-testid="right-cluster-fade"],
+            [data-testid="left-cluster-fade"],
+            [data-testid$="-cluster-fade"],
+            [data-testid="pane-titlebar-toolbar"]
+        ) {
+            background: transparent !important;
+            background-color: transparent !important;
+            background-image: none !important;
+            box-shadow: none !important;
+        }
     `;
     document.head.appendChild(style);
 
