@@ -2,7 +2,7 @@
 
 /**
  * 🛡️ Antigravity Project-Level Permissions Restoration & Concurrent Isolation
- * Task ID: project_permissions_ux_merge_and_prompt_shield_077
+ * Task ID: scoped_merge_exclusions_and_global_permissions_merge_090
  *
  * Responsibilities:
  * 1. Conversation-Level Presets (Native Chat Footer):
@@ -87,7 +87,7 @@ const KNOWN_ACTION_TOKENS = new Set([
     'mcp'
 ]);
 
-const MERGEABLE_CANONICAL_ACTIONS = new Set(['read_file', 'write_file', 'read_url']);
+const MERGEABLE_EXACT_ACTIONS = new Set(['read_file', 'write_file', 'read_url', 'execute_url', 'download_url']);
 
 // Runtime State
 const projectPermissionsMap = new Map(); // projectId -> normalized project config
@@ -96,6 +96,7 @@ const convProjectIdCache = new Map();    // cascadeId -> resolved projectId
 const processedSteps = new Set();        // `${trajectoryId}:${stepIndex}`
 let cachedAgRuntime = null;
 let globalBaselineConfig = null;
+let globalRejectedMergeDirs = { local: [], remote: [] };
 let lastResolvedProjectId = null;
 let popoverEl = null;
 let isPopoverOpen = false;
@@ -174,22 +175,74 @@ export function shortLabelToCanonicalAction(shortOrRaw) {
     }
 }
 
+export function normalizeExactGrantAction(rawAction) {
+    const norm = String(rawAction || '').trim().toLowerCase();
+    switch (norm) {
+        case 'read':
+        case 'read_file':
+            return 'read_file';
+        case 'write':
+        case 'write_file':
+            return 'write_file';
+        case 'url':
+        case 'read_url':
+            return 'read_url';
+        case 'execute_url':
+            return 'execute_url';
+        case 'download_url':
+            return 'download_url';
+        case 'command':
+            return 'command';
+        case 'unsandboxed':
+            return 'unsandboxed';
+        case 'mcp':
+            return 'mcp';
+        default:
+            return norm;
+    }
+}
+
+export function exactActionToMergeBadgeLabel(exactAction) {
+    const raw = String(exactAction || '').trim();
+    if (raw === '*') return '全部类型';
+    const norm = normalizeExactGrantAction(raw);
+    switch (norm) {
+        case 'read_file':
+            return 'read';
+        case 'write_file':
+            return 'write';
+        case 'read_url':
+            return 'url';
+        case 'execute_url':
+            return 'exec_url';
+        case 'download_url':
+            return 'dl_url';
+        case '*':
+            return '全部类型';
+        default:
+            return actionToShortLabel(norm);
+    }
+}
+
 export function unwrapGrantRule(ruleStr) {
     const raw = String(ruleStr || '').trim();
     const m = raw.match(/^([a-zA-Z_][a-zA-Z0-9_-]*)\(([\s\S]*)\)$/);
     if (!m) {
         return {
             canonicalAction: 'read_file',
+            exactAction: 'read_file',
             shortAction: 'read',
             bareTarget: raw
         };
     }
     const rawAction = m[1].trim();
     const canonicalAction = shortLabelToCanonicalAction(rawAction);
+    const exactAction = normalizeExactGrantAction(rawAction);
     const shortAction = actionToShortLabel(canonicalAction);
     const bareTarget = m[2].trim();
     return {
         canonicalAction,
+        exactAction,
         shortAction,
         bareTarget
     };
@@ -344,9 +397,9 @@ function autoExecToProtoInt(execStr) {
 }
 
 /**
- * Parent-Path Merge Detection Algorithm (Bottom-Up Post-Order Trie + Ceiling Barrier)
+ * Parent-Path Merge Detection Algorithm (Bottom-Up Post-Order Trie + Scoped Ceiling Barrier)
  */
-export function normalizeRejectedMergeDirEntry(dirVal) {
+export function normalizeBareMergeDirTarget(dirVal, isUrlHint = false) {
     const raw = String(dirVal || '').trim();
     if (!raw) return '';
 
@@ -374,7 +427,80 @@ export function normalizeRejectedMergeDirEntry(dirVal) {
         return segs.length === 0 ? '/' : `/${segs.join('/')}/`;
     }
 
+    const domainRegex = isUrlHint
+        ? /^([a-z0-9-]+(?:\.[a-z0-9-]+)*(?::\d+)?)(\/.*)?$/i
+        : /^([a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?)(\/.*)?$/i;
+    const domainMatch = decoded.match(domainRegex);
+    if (domainMatch) {
+        const host = domainMatch[1].toLowerCase();
+        const strippedRest = (domainMatch[2] || '').replace(/(?:\/\*\*|\/\*|\/)+$/, '');
+        const segs = strippedRest.split('/').filter(Boolean);
+        return segs.length === 0 ? `${host}/` : `${host}/${segs.join('/')}/`;
+    }
+
     return decoded.replace(/\/+$/, '') + '/';
+}
+
+export function parseRejectedMergeDirEntry(rawEntry) {
+    const raw = String(rawEntry || '').trim();
+    if (!raw) return null;
+
+    const scopedMatch = raw.match(/^(allow|deny|ask|\*):([a-zA-Z_][a-zA-Z0-9_*-]*|\*):([\s\S]+)$/i);
+    if (scopedMatch) {
+        const mode = scopedMatch[1].toLowerCase();
+        const rawAct = scopedMatch[2].trim();
+        const exactAction = rawAct === '*' ? '*' : (normalizeExactGrantAction(rawAct) || '*');
+        const isUrlHint =
+            exactAction === 'read_url' ||
+            exactAction === 'execute_url' ||
+            exactAction === 'download_url';
+        const dirPath = normalizeBareMergeDirTarget(scopedMatch[3], isUrlHint);
+        if (!dirPath) return null;
+        const isLegacyWildcard = mode === '*' && exactAction === '*';
+        const shortAction = exactAction === '*' ? '全部类型' : exactActionToMergeBadgeLabel(exactAction);
+        const key = isLegacyWildcard ? dirPath : `${mode}:${exactAction}:${dirPath}`;
+        return {
+            key,
+            mode,
+            exactAction,
+            shortAction,
+            dirPath,
+            isLegacyWildcard
+        };
+    }
+
+    const dirPath = normalizeBareMergeDirTarget(raw, false);
+    if (!dirPath) return null;
+    return {
+        key: dirPath,
+        mode: '*',
+        exactAction: '*',
+        shortAction: '全部类型',
+        dirPath,
+        isLegacyWildcard: true
+    };
+}
+
+export function formatRejectedMergeDirEntry(dirPath, mode = '*', exactAction = '*') {
+    const rawMode = String(mode || '*').trim().toLowerCase();
+    const normMode = (rawMode === 'allow' || rawMode === 'deny' || rawMode === 'ask' || rawMode === '*') ? rawMode : '*';
+    const rawAct = String(exactAction || '*').trim();
+    const normAct = (rawAct === '*' || !rawAct) ? '*' : normalizeExactGrantAction(rawAct);
+    const isUrlHint =
+        normAct === 'read_url' ||
+        normAct === 'execute_url' ||
+        normAct === 'download_url';
+    const normDir = normalizeBareMergeDirTarget(dirPath, isUrlHint);
+    if (!normDir) return '';
+    if (normMode === '*' && normAct === '*') {
+        return normDir;
+    }
+    return `${normMode}:${normAct}:${normDir}`;
+}
+
+export function normalizeRejectedMergeDirEntry(dirVal) {
+    const parsed = parseRejectedMergeDirEntry(dirVal);
+    return parsed ? parsed.key : '';
 }
 
 export function normalizeRejectedMergeDirsList(rawList) {
@@ -413,29 +539,41 @@ export function isSafeFilesystemMergeDir(rootKind, dirSegs) {
     return false;
 }
 
-function parseRuleTargetForMergeTree(bareTarget) {
+function buildUrlMergeTreeMeta(origin, rawRest) {
+    const cleanOrigin = origin.toLowerCase();
+    const rest = rawRest || '';
+    const isExplicitDir = rest === '' || rest === '/' || /(?:\/\*\*|\/\*|\/)$/.test(rest);
+    const strippedRest = rest.replace(/(?:\/\*\*|\/\*|\/)+$/, '');
+    const segs = strippedRest.split('/').filter(Boolean);
+    return {
+        treeKey: `url:${cleanOrigin}`,
+        kind: 'url',
+        origin: cleanOrigin,
+        rootKind: null,
+        segs,
+        isExplicitDir
+    };
+}
+
+function parseRuleTargetForMergeTree(bareTarget, exactAction = '') {
     const raw = String(bareTarget || '').trim();
     if (!raw) return null;
 
     // 1. Check HTTP/HTTPS URL path
     const urlMatch = raw.match(/^(https?:\/\/[^\/]+)(\/.*)?$/i);
     if (urlMatch) {
-        const origin = urlMatch[1].toLowerCase();
-        const rawRest = urlMatch[2] || '';
-        const isExplicitDir = rawRest === '' || rawRest === '/' || /(?:\/\*\*|\/\*|\/)$/.test(rawRest);
-        const strippedRest = rawRest.replace(/(?:\/\*\*|\/\*|\/)+$/, '');
-        const segs = strippedRest.split('/').filter(Boolean);
-        return {
-            treeKey: `url:${origin}`,
-            kind: 'url',
-            origin,
-            rootKind: null,
-            segs,
-            isExplicitDir
-        };
+        return buildUrlMergeTreeMeta(urlMatch[1], urlMatch[2]);
     }
 
-    // 2. Check Local Filesystem path (/... or ~/...)
+    // 2. Check schemeless domain targets for URL actions
+    if (exactAction === 'read_url' || exactAction === 'execute_url' || exactAction === 'download_url') {
+        const domainMatch = raw.match(/^([a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?)(\/.*)?$/i);
+        if (domainMatch) {
+            return buildUrlMergeTreeMeta(domainMatch[1], domainMatch[2]);
+        }
+    }
+
+    // 3. Check Local Filesystem path (/... or ~/...)
     const decoded = safeDecodeURIComponent(raw.replace(/^file:\/\//i, '')).trim();
     if (decoded.startsWith('~/') || decoded === '~/**' || decoded === '~/*') {
         const isExplicitDir = /(?:\/\*\*|\/\*|\/)$/.test(decoded);
@@ -510,30 +648,45 @@ function hasRejectedBarrierBetween(treeMeta, ancestorSegs, descendantSegs, rejec
     return false;
 }
 
-export function detectMergeableGrantGroups(permissionGrants, rejectedMergeDirs = []) {
+export function detectMergeableGrantGroups(permissionGrants, rejectedMergeDirs = [], options = {}) {
     if (!permissionGrants || typeof permissionGrants !== 'object') return [];
 
-    const rejectedSet = new Set(normalizeRejectedMergeDirsList(rejectedMergeDirs));
+    const parsedRejected = [];
+    if (Array.isArray(rejectedMergeDirs)) {
+        const seenKeys = new Set();
+        for (const item of rejectedMergeDirs) {
+            const parsed = parseRejectedMergeDirEntry(item);
+            if (parsed && !seenKeys.has(parsed.key)) {
+                seenKeys.add(parsed.key);
+                parsedRejected.push(parsed);
+            }
+        }
+    }
+
+    const modes = Array.isArray(options?.modes) ? options.modes : ['allow', 'deny', 'ask'];
+    const filterAction = options?.filterAction ? normalizeExactGrantAction(options.filterAction) : null;
     const allDetectedGroups = [];
 
-    for (const mode of ['allow', 'deny']) {
+    for (const mode of modes) {
         const modeList = Array.isArray(permissionGrants[mode]) ? permissionGrants[mode] : [];
         if (modeList.length < 2) continue;
 
-        // Bucket by canonicalAction -> treeKey
+        // Bucket by exactAction -> treeKey
         const actionBuckets = new Map();
 
         modeList.forEach((rawRule, orderIdx) => {
             const unwrapped = unwrapGrantRule(rawRule);
-            if (!MERGEABLE_CANONICAL_ACTIONS.has(unwrapped.canonicalAction)) return;
+            const exactAction = unwrapped.exactAction;
+            if (!MERGEABLE_EXACT_ACTIONS.has(exactAction)) return;
+            if (filterAction && exactAction !== filterAction) return;
 
-            const parsedPath = parseRuleTargetForMergeTree(unwrapped.bareTarget);
+            const parsedPath = parseRuleTargetForMergeTree(unwrapped.bareTarget, exactAction);
             if (!parsedPath) return;
 
-            if (!actionBuckets.has(unwrapped.canonicalAction)) {
-                actionBuckets.set(unwrapped.canonicalAction, new Map());
+            if (!actionBuckets.has(exactAction)) {
+                actionBuckets.set(exactAction, new Map());
             }
-            const treeMap = actionBuckets.get(unwrapped.canonicalAction);
+            const treeMap = actionBuckets.get(exactAction);
             if (!treeMap.has(parsedPath.treeKey)) {
                 treeMap.set(parsedPath.treeKey, {
                     meta: {
@@ -554,8 +707,15 @@ export function detectMergeableGrantGroups(permissionGrants, rejectedMergeDirs =
 
         const modeGroups = [];
 
-        for (const [canonicalAction, treeMap] of actionBuckets.entries()) {
-            const shortAction = actionToShortLabel(canonicalAction);
+        for (const [exactAction, treeMap] of actionBuckets.entries()) {
+            const canonicalAction = shortLabelToCanonicalAction(exactAction);
+            const shortAction = exactActionToMergeBadgeLabel(exactAction);
+            const scopedRejectedSet = new Set();
+            for (const rej of parsedRejected) {
+                if ((rej.mode === '*' || rej.mode === mode) && (rej.exactAction === '*' || rej.exactAction === exactAction)) {
+                    scopedRejectedSet.add(rej.dirPath);
+                }
+            }
 
             for (const { meta, entries } of treeMap.values()) {
                 if (entries.length < 2) continue;
@@ -615,10 +775,10 @@ export function detectMergeableGrantGroups(permissionGrants, rejectedMergeDirs =
                     const pending = [];
                     collectUnconsumedSubtreeRules(dirNode, pending);
 
-                    // Ceiling Barrier: if the user explicitly rejected merging into `candidateTargetPath`,
-                    // seal all unconsumed rules under this node so they NEVER bubble past this ceiling
-                    // to merge into an even broader parent directory, while keeping deeper childGroups intact.
-                    if (rejectedSet.has(candidateTargetPath)) {
+                    // Ceiling Barrier: if the user explicitly rejected merging into `candidateTargetPath`
+                    // for this (mode, exactAction) scope, seal all unconsumed rules under this node so they
+                    // NEVER bubble past this ceiling, while keeping deeper childGroups intact.
+                    if (scopedRejectedSet.has(candidateTargetPath)) {
                         for (const r of pending) {
                             consumedOrders.add(r.orderIdx);
                         }
@@ -628,7 +788,7 @@ export function detectMergeableGrantGroups(permissionGrants, rejectedMergeDirs =
                     // Find strict child groups inside dirNode's subtree that are NOT separated by a rejected barrier
                     const childGroups = treeActiveGroups.filter(
                         g => isStrictSegPrefix(dirNode.segs, g.dirSegs) &&
-                             !hasRejectedBarrierBetween(meta, dirNode.segs, g.dirSegs, rejectedSet)
+                             !hasRejectedBarrierBetween(meta, dirNode.segs, g.dirSegs, scopedRejectedSet)
                     );
                     const hasDirectExplicitDirRule = dirNode.rules.some(r => r.isExplicitDir && !consumedOrders.has(r.orderIdx));
 
@@ -661,16 +821,17 @@ export function detectMergeableGrantGroups(permissionGrants, rejectedMergeDirs =
                     combinedEntries.sort((a, b) => a.orderIdx - b.orderIdx);
                     if (combinedEntries.length >= 2) {
                         const targetPath = candidateTargetPath;
-                        const targetRule = `${canonicalAction}(${targetPath})`;
+                        const targetRule = `${exactAction}(${targetPath})`;
                         const sourceRules = combinedEntries.map(e => e.rawRule);
                         if (sourceRules.length >= 2) {
                             treeActiveGroups.push({
                                 dirSegs: dirNode.segs,
                                 minOrderIdx: combinedEntries[0].orderIdx,
                                 entries: combinedEntries,
-                                id: `${mode}:${canonicalAction}:${targetPath}`,
+                                id: `${mode}:${exactAction}:${targetPath}`,
                                 mode,
                                 canonicalAction,
+                                exactAction,
                                 shortAction,
                                 targetPath,
                                 targetRule,
@@ -692,6 +853,7 @@ export function detectMergeableGrantGroups(permissionGrants, rejectedMergeDirs =
                 id: g.id,
                 mode: g.mode,
                 canonicalAction: g.canonicalAction,
+                exactAction: g.exactAction,
                 shortAction: g.shortAction,
                 targetPath: g.targetPath,
                 targetRule: g.targetRule,
@@ -701,6 +863,52 @@ export function detectMergeableGrantGroups(permissionGrants, rejectedMergeDirs =
     }
 
     return allDetectedGroups;
+}
+
+export function applySelectedMergeGroupsToGrants(origGrants, selectedGroups) {
+    const grants = origGrants && typeof origGrants === 'object' ? origGrants : {};
+    const selected = Array.isArray(selectedGroups) ? selectedGroups : [];
+
+    const rebuildModeList = (modeName) => {
+        const rawArr = Array.isArray(grants[modeName]) ? grants[modeName] : [];
+        const modeSelected = selected.filter(g => g && g.mode === modeName);
+        if (modeSelected.length === 0) return [...rawArr];
+
+        const ruleToGroup = new Map();
+        for (const grp of modeSelected) {
+            if (!Array.isArray(grp.sourceRules)) continue;
+            for (const sr of grp.sourceRules) {
+                ruleToGroup.set(sr, grp);
+            }
+        }
+
+        const emittedGroupIds = new Set();
+        const seenRules = new Set();
+        const out = [];
+
+        for (const r of rawArr) {
+            const matchedGrp = ruleToGroup.get(r);
+            if (matchedGrp) {
+                if (!emittedGroupIds.has(matchedGrp.id)) {
+                    emittedGroupIds.add(matchedGrp.id);
+                    if (!seenRules.has(matchedGrp.targetRule)) {
+                        seenRules.add(matchedGrp.targetRule);
+                        out.push(matchedGrp.targetRule);
+                    }
+                }
+            } else if (!seenRules.has(r)) {
+                seenRules.add(r);
+                out.push(r);
+            }
+        }
+        return out;
+    };
+
+    return {
+        allow: rebuildModeList('allow'),
+        deny: rebuildModeList('deny'),
+        ask: rebuildModeList('ask')
+    };
 }
 
 /**
@@ -788,6 +996,30 @@ async function getConnectRpcBaseAndHeaders() {
 /**
  * Worker API Communication
  */
+function hydrateGlobalRejectedMergeDirs(rawObj) {
+    if (!rawObj || typeof rawObj !== 'object') return;
+    globalRejectedMergeDirs = {
+        local: normalizeRejectedMergeDirsList(rawObj.local),
+        remote: normalizeRejectedMergeDirsList(rawObj.remote)
+    };
+}
+
+function encodePayloadBase64Url(payload) {
+    const safePayload = payload || {};
+    const jsonStr = JSON.stringify(safePayload);
+    const bytes = new TextEncoder().encode(jsonStr);
+    let binary = '';
+    const chunkLen = 8192;
+    for (let i = 0; i < bytes.length; i += chunkLen) {
+        const slice = bytes.subarray(i, Math.min(i + chunkLen, bytes.length));
+        for (let j = 0; j < slice.length; j++) {
+            binary += String.fromCharCode(slice[j]);
+        }
+    }
+    // Use URL-safe base64 (no +, /, or = that proxies or URL parsers can mangle)
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 async function loadAllProjectsFromWorker() {
     try {
         const res = await fetch(`${WORKER_API_URL}?action=list&nocache=1&_t=${Date.now()}`);
@@ -795,6 +1027,9 @@ async function loadAllProjectsFromWorker() {
         if (data && data.success && Array.isArray(data.projects)) {
             if (data.globalBaseline) {
                 globalBaselineConfig = data.globalBaseline;
+            }
+            if (data.globalRejectedMergeDirs) {
+                hydrateGlobalRejectedMergeDirs(data.globalRejectedMergeDirs);
             }
             projectPermissionsMap.delete('custom-project');
             projectByNameMap.delete('custom-project');
@@ -832,18 +1067,7 @@ function indexProjectConfig(proj) {
 
 async function saveProjectToWorker(payload) {
     const safePayload = payload || {};
-    const jsonStr = JSON.stringify(safePayload);
-    const bytes = new TextEncoder().encode(jsonStr);
-    let binary = '';
-    const chunkLen = 8192;
-    for (let i = 0; i < bytes.length; i += chunkLen) {
-        const slice = bytes.subarray(i, Math.min(i + chunkLen, bytes.length));
-        for (let j = 0; j < slice.length; j++) {
-            binary += String.fromCharCode(slice[j]);
-        }
-    }
-    // Use URL-safe base64 (no +, /, or = that proxies or URL parsers can mangle)
-    const b64Url = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const b64Url = encodePayloadBase64Url(safePayload);
     const params = new URLSearchParams({
         action: 'save',
         nocache: '1',
@@ -856,12 +1080,41 @@ async function saveProjectToWorker(payload) {
     const res = await fetch(`${WORKER_API_URL}?${params.toString()}`);
     const data = await res.json();
     if (data && data.success && data.project) {
+        if (data.globalRejectedMergeDirs) {
+            hydrateGlobalRejectedMergeDirs(data.globalRejectedMergeDirs);
+        }
         indexProjectConfig(data.project);
         if (Array.isArray(data.projects)) {
             for (const p of data.projects) indexProjectConfig(p);
         }
     }
     return data;
+}
+
+async function saveGlobalRejectedMergeDirsToWorker(scope, nextList) {
+    try {
+        const scopeKey = scope === 'remote' ? 'remote' : 'local';
+        const normList = normalizeRejectedMergeDirsList(nextList);
+        const b64Url = encodePayloadBase64Url({
+            scope: scopeKey,
+            rejectedMergeDirs: normList
+        });
+        const params = new URLSearchParams({
+            action: 'save_global_rejected',
+            nocache: '1',
+            _t: String(Date.now()),
+            payload_b64: b64Url
+        });
+        const res = await fetch(`${WORKER_API_URL}?${params.toString()}`);
+        const data = await res.json();
+        if (data && data.success && data.globalRejectedMergeDirs) {
+            hydrateGlobalRejectedMergeDirs(data.globalRejectedMergeDirs);
+        }
+        return data;
+    } catch (err) {
+        console.warn('[Project Permissions] Failed to save global rejected merge dirs:', err);
+        return { success: false, error: err.message || String(err) };
+    }
 }
 
 /**
@@ -1889,6 +2142,89 @@ function ensureStylesInjected() {
             color: #ffffff !important;
             opacity: 1 !important;
         }
+        [data-leviosa-global-perm-header="true"] {
+            flex-wrap: wrap !important;
+        }
+        [data-leviosa-global-perm-shrink="true"] {
+            display: inline-flex !important;
+            flex-direction: row-reverse !important;
+            align-items: center !important;
+            gap: 6px !important;
+        }
+        .leviosa-global-perm-tools {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            flex-shrink: 0;
+        }
+        .leviosa-global-merge-status {
+            font-size: 11px;
+            color: #10b981;
+            white-space: nowrap;
+            font-weight: 500;
+            margin-right: 2px;
+        }
+        .leviosa-global-merge-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 4px;
+            height: 28px;
+            min-width: 28px;
+            padding: 0 7px;
+            border-radius: 6px;
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            background: rgba(148, 163, 184, 0.08);
+            color: #94a3b8;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+            flex-shrink: 0;
+            transition: all 0.16s ease;
+        }
+        .leviosa-global-merge-btn:hover {
+            background: rgba(148, 163, 184, 0.18);
+            border-color: rgba(148, 163, 184, 0.36);
+            color: #e2e8f0;
+        }
+        .leviosa-global-merge-btn[data-has-candidates="true"] {
+            background: rgba(16, 185, 129, 0.15);
+            border-color: rgba(16, 185, 129, 0.42);
+            color: #6ee7b7;
+        }
+        .leviosa-global-merge-btn[data-has-candidates="true"]:hover {
+            background: rgba(16, 185, 129, 0.24);
+            border-color: rgba(16, 185, 129, 0.65);
+            color: #a7f3d0;
+        }
+        .leviosa-global-merge-count {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-width: 15px;
+            height: 15px;
+            padding: 0 4px;
+            border-radius: 999px;
+            background: rgba(16, 185, 129, 0.28);
+            color: #a7f3d0;
+            font-size: 10px;
+            font-weight: 700;
+            line-height: 1;
+        }
+        .leviosa-global-merge-preview-box {
+            flex: 0 0 100% !important;
+            width: 100% !important;
+            box-sizing: border-box !important;
+            margin-top: 8px;
+            display: none;
+            flex-direction: column;
+            gap: 7px;
+            padding: 9px 10px;
+            border-radius: 8px;
+            background: rgba(16, 185, 129, 0.07);
+            border: 1px solid rgba(16, 185, 129, 0.28);
+            color: #e2e8f0;
+        }
     `;
     if (style.textContent !== cssText) {
         style.textContent = cssText;
@@ -2041,6 +2377,217 @@ function updateTopbarButtonDisplay(btnEl, projConfig) {
         btnEl.title = `项目权限 (未启用独立覆盖): ${projConfig.name}${grantsCount > 0 ? ` (已存 ${grantsCount} 条规则)` : ''}\n点击开启当前项目独立文件与执行权限`;
         btnEl.innerHTML = shieldOutlineSvg;
     }
+}
+
+/**
+ * Shared Inline Merge Preview & Scoped Rejected Dirs Box UI Helpers
+ */
+function clearMergePreviewBoxState(boxEl) {
+    if (!boxEl) return;
+    boxEl.removeAttribute('data-merge-preview-open');
+    boxEl.removeAttribute('data-preview-mode');
+    boxEl.removeAttribute('data-open-scope');
+    boxEl.removeAttribute('data-open-action');
+    boxEl.style.display = 'none';
+    boxEl.innerHTML = '';
+}
+
+function renderRejectedDirsBoxUI(boxEl, { rejectedEntries, onRestoreEntry, onClose } = {}) {
+    if (!boxEl) return false;
+    const entries = Array.isArray(rejectedEntries) ? rejectedEntries : [];
+    if (entries.length === 0) {
+        clearMergePreviewBoxState(boxEl);
+        return false;
+    }
+
+    boxEl.setAttribute('data-merge-preview-open', 'true');
+    boxEl.setAttribute('data-preview-mode', 'rejected');
+    boxEl.style.background = 'rgba(148, 163, 184, 0.06)';
+    boxEl.style.border = '1px solid rgba(148, 163, 184, 0.20)';
+    boxEl.style.display = 'flex';
+    boxEl.innerHTML = `
+        <div style="font-size:11.5px;font-weight:600;color:#cbd5e1;">
+            已拒绝合并的父目录（${entries.length}）：
+        </div>
+        <div style="display:flex;flex-direction:column;gap:5px;max-height:220px;overflow-y:auto;">
+            ${entries.map((entry, rIdx) => {
+                const pillHtml = entry.isLegacyWildcard
+                    ? `<span class="leviosa-perm-action-pill" style="background:rgba(148,163,184,0.16);color:#cbd5e1;border:1px solid rgba(148,163,184,0.30);">全部类型</span>`
+                    : `<span class="leviosa-perm-action-pill" style="${entry.mode === '*' ? 'background:rgba(148,163,184,0.16);color:#cbd5e1;border:1px solid rgba(148,163,184,0.30);' : getModePillCss(entry.mode)}">${entry.mode === '*' ? '*' : getModeSymbol(entry.mode)} ${escapeHtml(entry.shortAction)}</span>`;
+                return `
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:6px;background:rgba(15,23,42,0.68);border:1px solid rgba(255,255,255,0.08);">
+                    <div style="display:flex;align-items:center;gap:7px;min-width:0;flex:1;">
+                        ${pillHtml}
+                        <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#e2e8f0;word-break:break-all;line-height:1.35;min-width:0;flex:1;user-select:text;" title="${escapeHtml(entry.dirPath)}">${escapeHtml(entry.dirPath)}</span>
+                    </div>
+                    <button type="button" data-action="restore-rejected-dir" data-rejected-idx="${rIdx}" style="padding:2px 8px;border-radius:5px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.34);color:#6ee7b7;font-size:10.5px;font-weight:500;cursor:pointer;flex-shrink:0;white-space:nowrap;">恢复</button>
+                </div>
+                `;
+            }).join('')}
+        </div>
+        <div style="display:flex;align-items:center;justify-content:flex-end;padding-top:2px;">
+            <button type="button" data-action="close-rejected-merges" style="padding:3px 10px;border-radius:6px;background:rgba(148,163,184,0.14);border:1px solid rgba(148,163,184,0.28);color:#cbd5e1;font-size:11px;cursor:pointer;">收起</button>
+        </div>
+    `;
+
+    const closeRejectedBtn = boxEl.querySelector('[data-action="close-rejected-merges"]');
+    if (closeRejectedBtn) {
+        closeRejectedBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            if (typeof onClose === 'function') {
+                onClose();
+            } else {
+                clearMergePreviewBoxState(boxEl);
+            }
+        });
+    }
+
+    boxEl.querySelectorAll('[data-action="restore-rejected-dir"]').forEach(restoreBtn => {
+        restoreBtn.addEventListener('click', async (ev) => {
+            ev.stopPropagation();
+            const rIdx = Number(restoreBtn.getAttribute('data-rejected-idx'));
+            const entry = entries[rIdx];
+            if (!entry || typeof onRestoreEntry !== 'function') return;
+            await onRestoreEntry(entry, rIdx);
+        });
+    });
+
+    return true;
+}
+
+function renderMergeCandidatesBoxUI(boxEl, { candidateGroups, onRejectGroup, onConfirm, onCancel } = {}) {
+    if (!boxEl) return false;
+    const groups = Array.isArray(candidateGroups) ? candidateGroups : [];
+    if (groups.length === 0) {
+        clearMergePreviewBoxState(boxEl);
+        return false;
+    }
+
+    boxEl.setAttribute('data-merge-preview-open', 'true');
+    boxEl.setAttribute('data-preview-mode', 'merge');
+    boxEl.style.background = 'rgba(16, 185, 129, 0.07)';
+    boxEl.style.border = '1px solid rgba(16, 185, 129, 0.28)';
+    boxEl.style.display = 'flex';
+    boxEl.innerHTML = `
+        <div style="font-size:11.5px;font-weight:600;color:#a7f3d0;">
+            🪄 检测到 ${groups.length} 组可合并父路径：
+        </div>
+        <div style="display:flex;flex-direction:column;gap:7px;max-height:260px;overflow-y:auto;padding-right:2px;">
+            ${groups.map((group, gIdx) => {
+                const pillCss = getModePillCss(group.mode);
+                const sym = getModeSymbol(group.mode);
+                const bareSources = group.sourceRules.map(sr => unwrapGrantRule(sr).bareTarget);
+                return `
+                <div style="display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:7px;background:rgba(15,23,42,0.75);border:1px solid rgba(255,255,255,0.09);">
+                    <!-- Row 1: Controls, Action Pill, and Group Info -->
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none;min-width:0;flex:1;">
+                            <input type="checkbox" data-merge-check="${gIdx}" checked style="cursor:pointer;accent-color:#10b981;flex-shrink:0;width:14px;height:14px;" />
+                            <span class="leviosa-perm-action-pill" style="${pillCss};flex-shrink:0;">${sym} ${escapeHtml(group.shortAction)}</span>
+                            <span style="font-size:11px;color:#a7f3d0;font-weight:600;white-space:nowrap;">合并为公共父路径：</span>
+                        </label>
+                        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                            <span style="font-size:10px;color:#94a3b8;font-weight:500;">(${group.sourceRules.length} 条子规则 → 1)</span>
+                            <button type="button" class="leviosa-perm-muted-icon-btn" data-action="reject-merge-group" data-group-idx="${gIdx}" title="屏蔽此父目录（后续不再提示合并到此层级）" aria-label="屏蔽此父目录" style="width:20px;height:20px;display:flex;align-items:center;justify-content:center;">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="width:13px;height:13px;">
+                                    <circle cx="12" cy="12" r="9"></circle>
+                                    <line x1="5.7" y1="5.7" x2="18.3" y2="18.3"></line>
+                                </svg>
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Row 2: Target Merged Parent Path (Full-width distinct callout, wrapped, no truncation) -->
+                    <div style="display:flex;align-items:flex-start;gap:6px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.28);border-radius:6px;padding:6px 9px;">
+                        <span style="font-size:12px;line-height:1.4;flex-shrink:0;">📁</span>
+                        <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:600;color:#34d399;word-break:break-all;line-height:1.4;user-select:text;" title="${escapeHtml(group.targetPath)}">${escapeHtml(group.targetPath)}</span>
+                    </div>
+
+                    <!-- Row 3: Child Source Paths (Distinct, non-truncated list with common prefix dimming and subpath highlighting!) -->
+                    <div style="display:flex;flex-direction:column;gap:3px;padding:2px 0 2px 4px;">
+                        <div style="font-size:10px;color:#94a3b8;font-weight:500;padding-left:2px;">↳ 包含以下 ${bareSources.length} 项子路径：</div>
+                        <div style="display:flex;flex-direction:column;gap:3px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;">
+                            ${bareSources.map(bs => {
+                                let renderedPath = '';
+                                const targetBaseWithSlash = group.targetPath.endsWith('/') ? group.targetPath : (group.targetPath + '/');
+                                const targetBaseNoSlash = group.targetPath.endsWith('/') ? group.targetPath.slice(0, -1) : group.targetPath;
+
+                                if (bs.startsWith(targetBaseWithSlash)) {
+                                    const sub = bs.slice(targetBaseWithSlash.length);
+                                    renderedPath = `<span style="color:#64748b;">${escapeHtml(targetBaseWithSlash)}</span><span style="color:#f8fafc;font-weight:600;background:rgba(255,255,255,0.06);padding:1px 3px;border-radius:3px;">${escapeHtml(sub)}</span>`;
+                                } else if (bs.startsWith(targetBaseNoSlash)) {
+                                    const sub = bs.slice(targetBaseNoSlash.length);
+                                    renderedPath = `<span style="color:#64748b;">${escapeHtml(targetBaseNoSlash)}</span><span style="color:#f8fafc;font-weight:600;background:rgba(255,255,255,0.06);padding:1px 3px;border-radius:3px;">${escapeHtml(sub)}</span>`;
+                                } else {
+                                    renderedPath = `<span style="color:#cbd5e1;">${escapeHtml(bs)}</span>`;
+                                }
+
+                                return `
+                                <div style="display:flex;align-items:flex-start;gap:5px;word-break:break-all;line-height:1.35;white-space:normal;padding:3px 6px;border-radius:4px;background:rgba(15,23,42,0.5);border:1px solid rgba(255,255,255,0.04);" title="${escapeHtml(bs)}">
+                                    <span style="color:#10b981;flex-shrink:0;user-select:none;font-weight:bold;">•</span>
+                                    <span style="user-select:text;flex:1;min-width:0;">${renderedPath}</span>
+                                </div>
+                                `;
+                            }).join('')}
+                        </div>
+                    </div>
+                </div>
+                `;
+            }).join('')}
+        </div>
+        <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px;padding-top:2px;">
+            <button type="button" data-action="cancel-merge-grants" style="padding:3px 10px;border-radius:6px;background:rgba(148,163,184,0.14);border:1px solid rgba(148,163,184,0.28);color:#cbd5e1;font-size:11px;cursor:pointer;">取消</button>
+            <button type="button" data-action="confirm-merge-grants" style="padding:3px 11px;border-radius:6px;background:#10b981;border:none;color:#052e16;font-size:11px;font-weight:600;cursor:pointer;">✓ 确认合并</button>
+        </div>
+    `;
+
+    boxEl.querySelectorAll('[data-action="reject-merge-group"]').forEach(rejBtn => {
+        rejBtn.addEventListener('click', async (ev) => {
+            ev.stopPropagation();
+            const gIdx = Number(rejBtn.getAttribute('data-group-idx'));
+            const grp = groups[gIdx];
+            if (!grp || typeof onRejectGroup !== 'function') return;
+            await onRejectGroup(grp, gIdx);
+        });
+    });
+
+    const cancelMergeBtn = boxEl.querySelector('[data-action="cancel-merge-grants"]');
+    if (cancelMergeBtn) {
+        cancelMergeBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            if (typeof onCancel === 'function') {
+                onCancel();
+            } else {
+                clearMergePreviewBoxState(boxEl);
+            }
+        });
+    }
+
+    const confirmMergeBtn = boxEl.querySelector('[data-action="confirm-merge-grants"]');
+    if (confirmMergeBtn) {
+        confirmMergeBtn.addEventListener('click', async (ev) => {
+            ev.stopPropagation();
+            const selectedGroups = [];
+            const uncheckedGroups = [];
+
+            boxEl.querySelectorAll('input[type="checkbox"][data-merge-check]').forEach(chk => {
+                const gIdx = Number(chk.getAttribute('data-merge-check'));
+                const grp = groups[gIdx];
+                if (!grp) return;
+                if (chk.checked) {
+                    selectedGroups.push(grp);
+                } else {
+                    uncheckedGroups.push(grp);
+                }
+            });
+
+            if (typeof onConfirm === 'function') {
+                await onConfirm(selectedGroups, uncheckedGroups);
+            }
+        });
+    }
+
+    return true;
 }
 
 /**
@@ -2412,67 +2959,24 @@ function bindPermissionControlEvents(containerEl, projConfig, isEmbeddedCard, al
     const mergePreviewBox = containerEl.querySelector('[data-merge-preview-box]');
 
     const closeMergePreview = () => {
-        if (!mergePreviewBox) return;
-        mergePreviewBox.removeAttribute('data-merge-preview-open');
-        mergePreviewBox.removeAttribute('data-preview-mode');
-        mergePreviewBox.style.display = 'none';
-        mergePreviewBox.innerHTML = '';
+        clearMergePreviewBoxState(mergePreviewBox);
     };
 
     const renderRejectedMergeDirsPanel = (targetProj) => {
         const box = containerEl.querySelector('[data-merge-preview-box]');
         if (!box) return;
-        const rejectedList = normalizeRejectedMergeDirsList(targetProj?.rejectedMergeDirs);
-        if (rejectedList.length === 0) {
-            box.removeAttribute('data-merge-preview-open');
-            box.removeAttribute('data-preview-mode');
-            box.style.display = 'none';
-            box.innerHTML = '';
-            return;
-        }
+        const rejectedEntries = normalizeRejectedMergeDirsList(targetProj?.rejectedMergeDirs)
+            .map(parseRejectedMergeDirEntry)
+            .filter(Boolean);
 
-        box.setAttribute('data-merge-preview-open', 'true');
-        box.setAttribute('data-preview-mode', 'rejected');
-        box.style.background = 'rgba(148, 163, 184, 0.06)';
-        box.style.border = '1px solid rgba(148, 163, 184, 0.20)';
-        box.style.display = 'flex';
-        box.innerHTML = `
-            <div style="font-size:11.5px;font-weight:600;color:#cbd5e1;">
-                已拒绝合并的父目录（${rejectedList.length}）：
-            </div>
-            <div style="display:flex;flex-direction:column;gap:5px;max-height:220px;overflow-y:auto;">
-                ${rejectedList.map((dirPath, rIdx) => `
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:6px;background:rgba(15,23,42,0.68);border:1px solid rgba(255,255,255,0.08);">
-                        <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#e2e8f0;word-break:break-all;line-height:1.35;min-width:0;flex:1;user-select:text;" title="${escapeHtml(dirPath)}">${escapeHtml(dirPath)}</span>
-                        <button type="button" data-action="restore-rejected-dir" data-rejected-idx="${rIdx}" style="padding:2px 8px;border-radius:5px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.34);color:#6ee7b7;font-size:10.5px;font-weight:500;cursor:pointer;flex-shrink:0;white-space:nowrap;">恢复</button>
-                    </div>
-                `).join('')}
-            </div>
-            <div style="display:flex;align-items:center;justify-content:flex-end;padding-top:2px;">
-                <button type="button" data-action="close-rejected-merges" style="padding:3px 10px;border-radius:6px;background:rgba(148,163,184,0.14);border:1px solid rgba(148,163,184,0.28);color:#cbd5e1;font-size:11px;cursor:pointer;">收起</button>
-            </div>
-        `;
-
-        const closeRejectedBtn = box.querySelector('[data-action="close-rejected-merges"]');
-        if (closeRejectedBtn) {
-            closeRejectedBtn.addEventListener('click', (ev) => {
-                ev.stopPropagation();
-                box.removeAttribute('data-merge-preview-open');
-                box.removeAttribute('data-preview-mode');
-                box.style.display = 'none';
-                box.innerHTML = '';
-            });
-        }
-
-        box.querySelectorAll('[data-action="restore-rejected-dir"]').forEach(restoreBtn => {
-            restoreBtn.addEventListener('click', async (ev) => {
-                ev.stopPropagation();
-                const rIdx = Number(restoreBtn.getAttribute('data-rejected-idx'));
-                const dirToRestore = rejectedList[rIdx];
-                if (!dirToRestore) return;
-
+        renderRejectedDirsBoxUI(box, {
+            rejectedEntries,
+            onClose: closeMergePreview,
+            onRestoreEntry: async (entry) => {
                 const liveProj = projectPermissionsMap.get(projConfig.id) || targetProj || projConfig;
-                const nextRejected = normalizeRejectedMergeDirsList(liveProj.rejectedMergeDirs).filter(d => d !== dirToRestore);
+                const nextRejected = normalizeRejectedMergeDirsList(liveProj.rejectedMergeDirs).filter(
+                    d => d !== entry.key
+                );
                 const updated = await persistAndRefresh(
                     {
                         enabled: liveProj.enabled,
@@ -2486,7 +2990,7 @@ function bindPermissionControlEvents(containerEl, projConfig, isEmbeddedCard, al
                     const reopenBtn = containerEl.querySelector('[data-action="manage-rejected-merges"]');
                     if (reopenBtn) reopenBtn.click();
                 }
-            });
+            }
         });
     };
 
@@ -2495,104 +2999,19 @@ function bindPermissionControlEvents(containerEl, projConfig, isEmbeddedCard, al
         if (!box) return false;
         const candidateGroups = detectMergeableGrantGroups(targetProj.permissionGrants, targetProj.rejectedMergeDirs);
 
-        if (!candidateGroups || candidateGroups.length === 0) {
-            box.removeAttribute('data-merge-preview-open');
-            box.removeAttribute('data-preview-mode');
-            box.style.display = 'none';
-            box.innerHTML = '';
-            return false;
-        }
-
-        box.setAttribute('data-merge-preview-open', 'true');
-        box.setAttribute('data-preview-mode', 'merge');
-        box.style.background = 'rgba(16, 185, 129, 0.07)';
-        box.style.border = '1px solid rgba(16, 185, 129, 0.28)';
-        box.style.display = 'flex';
-        box.innerHTML = `
-            <div style="font-size:11.5px;font-weight:600;color:#a7f3d0;">
-                🪄 检测到 ${candidateGroups.length} 组可合并父路径：
-            </div>
-            <div style="display:flex;flex-direction:column;gap:7px;max-height:260px;overflow-y:auto;padding-right:2px;">
-                ${candidateGroups.map((group, gIdx) => {
-                    const pillCss = getModePillCss(group.mode);
-                    const sym = getModeSymbol(group.mode);
-                    const bareSources = group.sourceRules.map(sr => unwrapGrantRule(sr).bareTarget);
-                    return `
-                    <div style="display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:7px;background:rgba(15,23,42,0.75);border:1px solid rgba(255,255,255,0.09);">
-                        <!-- Row 1: Controls, Action Pill, and Group Info -->
-                        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none;min-width:0;flex:1;">
-                                <input type="checkbox" data-merge-check="${gIdx}" checked style="cursor:pointer;accent-color:#10b981;flex-shrink:0;width:14px;height:14px;" />
-                                <span class="leviosa-perm-action-pill" style="${pillCss};flex-shrink:0;">${sym} ${escapeHtml(group.shortAction)}</span>
-                                <span style="font-size:11px;color:#a7f3d0;font-weight:600;white-space:nowrap;">合并为公共父路径：</span>
-                            </label>
-                            <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-                                <span style="font-size:10px;color:#94a3b8;font-weight:500;">(${group.sourceRules.length} 条子规则 → 1)</span>
-                                <button type="button" class="leviosa-perm-muted-icon-btn" data-action="reject-merge-group" data-group-idx="${gIdx}" title="屏蔽此父目录（后续不再提示合并到此层级）" aria-label="屏蔽此父目录" style="width:20px;height:20px;display:flex;align-items:center;justify-content:center;">
-                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="width:13px;height:13px;">
-                                        <circle cx="12" cy="12" r="9"></circle>
-                                        <line x1="5.7" y1="5.7" x2="18.3" y2="18.3"></line>
-                                    </svg>
-                                </button>
-                            </div>
-                        </div>
-
-                        <!-- Row 2: Target Merged Parent Path (Full-width distinct callout, wrapped, no truncation) -->
-                        <div style="display:flex;align-items:flex-start;gap:6px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.28);border-radius:6px;padding:6px 9px;">
-                            <span style="font-size:12px;line-height:1.4;flex-shrink:0;">📁</span>
-                            <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:600;color:#34d399;word-break:break-all;line-height:1.4;user-select:text;" title="${escapeHtml(group.targetPath)}">${escapeHtml(group.targetPath)}</span>
-                        </div>
-
-                        <!-- Row 3: Child Source Paths (Distinct, non-truncated list with common prefix dimming and subpath highlighting!) -->
-                        <div style="display:flex;flex-direction:column;gap:3px;padding:2px 0 2px 4px;">
-                            <div style="font-size:10px;color:#94a3b8;font-weight:500;padding-left:2px;">↳ 包含以下 ${bareSources.length} 项子路径：</div>
-                            <div style="display:flex;flex-direction:column;gap:3px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;">
-                                ${bareSources.map(bs => {
-                                    let renderedPath = '';
-                                    const targetBaseWithSlash = group.targetPath.endsWith('/') ? group.targetPath : (group.targetPath + '/');
-                                    const targetBaseNoSlash = group.targetPath.endsWith('/') ? group.targetPath.slice(0, -1) : group.targetPath;
-
-                                    if (bs.startsWith(targetBaseWithSlash)) {
-                                        const sub = bs.slice(targetBaseWithSlash.length);
-                                        renderedPath = `<span style="color:#64748b;">${escapeHtml(targetBaseWithSlash)}</span><span style="color:#f8fafc;font-weight:600;background:rgba(255,255,255,0.06);padding:1px 3px;border-radius:3px;">${escapeHtml(sub)}</span>`;
-                                    } else if (bs.startsWith(targetBaseNoSlash)) {
-                                        const sub = bs.slice(targetBaseNoSlash.length);
-                                        renderedPath = `<span style="color:#64748b;">${escapeHtml(targetBaseNoSlash)}</span><span style="color:#f8fafc;font-weight:600;background:rgba(255,255,255,0.06);padding:1px 3px;border-radius:3px;">${escapeHtml(sub)}</span>`;
-                                    } else {
-                                        renderedPath = `<span style="color:#cbd5e1;">${escapeHtml(bs)}</span>`;
-                                    }
-
-                                    return `
-                                    <div style="display:flex;align-items:flex-start;gap:5px;word-break:break-all;line-height:1.35;white-space:normal;padding:3px 6px;border-radius:4px;background:rgba(15,23,42,0.5);border:1px solid rgba(255,255,255,0.04);" title="${escapeHtml(bs)}">
-                                        <span style="color:#10b981;flex-shrink:0;user-select:none;font-weight:bold;">•</span>
-                                        <span style="user-select:text;flex:1;min-width:0;">${renderedPath}</span>
-                                    </div>
-                                    `;
-                                }).join('')}
-                            </div>
-                        </div>
-                    </div>
-                    `;
-                }).join('')}
-            </div>
-            <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px;padding-top:2px;">
-                <button type="button" data-action="cancel-merge-grants" style="padding:3px 10px;border-radius:6px;background:rgba(148,163,184,0.14);border:1px solid rgba(148,163,184,0.28);color:#cbd5e1;font-size:11px;cursor:pointer;">取消</button>
-                <button type="button" data-action="confirm-merge-grants" style="padding:3px 11px;border-radius:6px;background:#10b981;border:none;color:#052e16;font-size:11px;font-weight:600;cursor:pointer;">✓ 确认合并</button>
-            </div>
-        `;
-
-        // Per-group immediate reject ("🚫 不再合并")
-        box.querySelectorAll('[data-action="reject-merge-group"]').forEach(rejBtn => {
-            rejBtn.addEventListener('click', async (ev) => {
-                ev.stopPropagation();
-                const gIdx = Number(rejBtn.getAttribute('data-group-idx'));
-                const grp = candidateGroups[gIdx];
-                if (!grp) return;
-
+        return renderMergeCandidatesBoxUI(box, {
+            candidateGroups,
+            onCancel: closeMergePreview,
+            onRejectGroup: async (grp) => {
                 const liveProj = projectPermissionsMap.get(projConfig.id) || targetProj || projConfig;
+                const scopedKey = formatRejectedMergeDirEntry(
+                    grp.targetPath,
+                    grp.mode,
+                    grp.exactAction || grp.canonicalAction
+                );
                 const nextRejected = normalizeRejectedMergeDirsList([
                     ...(liveProj.rejectedMergeDirs || []),
-                    grp.targetPath
+                    scopedKey
                 ]);
 
                 const updated = await persistAndRefresh({
@@ -2625,40 +3044,16 @@ function bindPermissionControlEvents(containerEl, projConfig, isEmbeddedCard, al
                         }, 3000);
                     }
                 }
-            });
-        });
-
-        const cancelMergeBtn = box.querySelector('[data-action="cancel-merge-grants"]');
-        const confirmMergeBtn = box.querySelector('[data-action="confirm-merge-grants"]');
-
-        if (cancelMergeBtn) {
-            cancelMergeBtn.addEventListener('click', (ev) => {
-                ev.stopPropagation();
-                closeMergePreview();
-            });
-        }
-
-        if (confirmMergeBtn) {
-            confirmMergeBtn.addEventListener('click', async (ev) => {
-                ev.stopPropagation();
-                const selectedGroups = [];
-                const uncheckedGroups = [];
-
-                box.querySelectorAll('input[type="checkbox"][data-merge-check]').forEach(chk => {
-                    const gIdx = Number(chk.getAttribute('data-merge-check'));
-                    const grp = candidateGroups[gIdx];
-                    if (!grp) return;
-                    if (chk.checked) {
-                        selectedGroups.push(grp);
-                    } else {
-                        uncheckedGroups.push(grp);
-                    }
-                });
-
+            },
+            onConfirm: async (selectedGroups, uncheckedGroups) => {
                 const liveProj = projectPermissionsMap.get(projConfig.id) || targetProj || projConfig;
                 const nextRejected = normalizeRejectedMergeDirsList([
                     ...(liveProj.rejectedMergeDirs || []),
-                    ...uncheckedGroups.map(g => g.targetPath)
+                    ...uncheckedGroups.map(g => formatRejectedMergeDirEntry(
+                        g.targetPath,
+                        g.mode,
+                        g.exactAction || g.canonicalAction
+                    ))
                 ]);
 
                 // If user unchecked ALL groups and clicked Confirm, persist rejected dirs and close cleanly
@@ -2676,45 +3071,7 @@ function bindPermissionControlEvents(containerEl, projConfig, isEmbeddedCard, al
                 }
 
                 const origGrants = liveProj.permissionGrants || { allow: [], deny: [], ask: [] };
-                const rebuildModeList = (modeName) => {
-                    const rawArr = Array.isArray(origGrants[modeName]) ? origGrants[modeName] : [];
-                    const modeSelected = selectedGroups.filter(g => g.mode === modeName);
-                    if (modeSelected.length === 0) return [...rawArr];
-
-                    const ruleToGroup = new Map();
-                    for (const grp of modeSelected) {
-                        for (const sr of grp.sourceRules) {
-                            ruleToGroup.set(sr, grp);
-                        }
-                    }
-
-                    const emittedGroupIds = new Set();
-                    const seenRules = new Set();
-                    const out = [];
-
-                    for (const r of rawArr) {
-                        const matchedGrp = ruleToGroup.get(r);
-                        if (matchedGrp) {
-                            if (!emittedGroupIds.has(matchedGrp.id)) {
-                                emittedGroupIds.add(matchedGrp.id);
-                                if (!seenRules.has(matchedGrp.targetRule)) {
-                                    seenRules.add(matchedGrp.targetRule);
-                                    out.push(matchedGrp.targetRule);
-                                }
-                            }
-                        } else if (!seenRules.has(r)) {
-                            seenRules.add(r);
-                            out.push(r);
-                        }
-                    }
-                    return out;
-                };
-
-                const nextGrants = {
-                    allow: rebuildModeList('allow'),
-                    deny: rebuildModeList('deny'),
-                    ask: rebuildModeList('ask')
-                };
+                const nextGrants = applySelectedMergeGroupsToGrants(origGrants, selectedGroups);
 
                 const beforeCount = (origGrants.allow?.length || 0) + (origGrants.deny?.length || 0) + (origGrants.ask?.length || 0);
                 const afterCount = nextGrants.allow.length + nextGrants.deny.length + nextGrants.ask.length;
@@ -2733,10 +3090,8 @@ function bindPermissionControlEvents(containerEl, projConfig, isEmbeddedCard, al
                     },
                     statusMsg
                 );
-            });
-        }
-
-        return true;
+            }
+        });
     };
 
     if (manageRejectedBtn && mergePreviewBox) {
@@ -2922,7 +3277,7 @@ function ensurePopoverElement() {
 function positionPopover(anchorEl) {
     if (!popoverEl || !anchorEl) return;
     const rect = anchorEl.getBoundingClientRect();
-    const popWidth = Math.min(420, window.innerWidth - 24);
+    const popWidth = Math.min(popoverEl.offsetWidth || 480, window.innerWidth - 24);
     const popHeight = popoverEl.offsetHeight || 420;
 
     let left = rect.left;
@@ -3663,6 +4018,460 @@ function maintainPermissionPromptButtons() {
 }
 
 /**
+ * Entry Point 4: Global Permissions Auto-Merge (Native KQ Sections in Local & Remote Settings)
+ */
+export function getLatestCommittedFiber(domEl) {
+    if (!domEl) return null;
+    const fiberKey = Object.keys(domEl).find(k => k.startsWith('__reactFiber$'));
+    if (!fiberKey) return null;
+    const fiber = domEl[fiberKey];
+    if (!fiber) return null;
+
+    let root = fiber;
+    let guard = 0;
+    while (root.return && guard < 300) {
+        root = root.return;
+        guard++;
+    }
+
+    const currentHostRoot = root?.stateNode?.current;
+    if (!currentHostRoot) {
+        return fiber;
+    }
+
+    if (root !== currentHostRoot && fiber.alternate) {
+        return fiber.alternate;
+    }
+    return fiber;
+}
+
+function detectGlobalSectionScope(headerRowEl, matchedFiber) {
+    // 1. Active Local / Remote tab button in ancestor sections
+    let domAnc = headerRowEl?.parentElement || null;
+    for (let depth = 0; depth < 12 && domAnc && domAnc !== document.body; depth++, domAnc = domAnc.parentElement) {
+        const activeTabs = domAnc.querySelectorAll('[role="button"].bg-secondary');
+        for (const tabEl of activeTabs) {
+            const txt = (tabEl.textContent || '').trim().toLowerCase();
+            if (txt === 'remote') return 'remote';
+            if (txt === 'local') return 'local';
+        }
+    }
+
+    // 2. React fiber / parent key containing 'cloud' or 'remote'
+    let fCurr = matchedFiber;
+    for (let depth = 0; depth < 24 && fCurr; depth++, fCurr = fCurr.return) {
+        const keyStr = String(fCurr.key || '').toLowerCase();
+        if (keyStr.includes('cloud') || keyStr.includes('remote')) {
+            return 'remote';
+        }
+        if (keyStr.includes('local')) {
+            return 'local';
+        }
+    }
+
+    // 3. Redux settingsScreen.selectedAuthority when in remote screen
+    const ss = getAgRuntime()?.store?.getState?.()?.settingsScreen;
+    if (ss && typeof ss === 'object') {
+        const activeScreen = String(ss.activeScreen || '').toLowerCase();
+        const selectedAuthority = String(ss.selectedAuthority || '').toLowerCase();
+        if (
+            selectedAuthority &&
+            selectedAuthority !== 'local' &&
+            (activeScreen.includes('remote') || activeScreen.includes('cloud') || selectedAuthority.includes('remote') || selectedAuthority.includes('cloud'))
+        ) {
+            return 'remote';
+        }
+    }
+
+    return 'local';
+}
+
+export function extractNativeQrSectionContext(headerRowEl) {
+    if (!headerRowEl || typeof headerRowEl.closest !== 'function') return null;
+    if (headerRowEl.closest('[data-testid="conversation-view"], #leviosa-project-perm-popover, #leviosa-project-settings-perm-wrapper')) {
+        return null;
+    }
+
+    const committedFiber = getLatestCommittedFiber(headerRowEl);
+    if (!committedFiber) return null;
+
+    let curr = committedFiber;
+    for (let depth = 0; depth < 12 && curr; depth++, curr = curr.return) {
+        const mp = curr.memoizedProps;
+        if (!mp || typeof mp !== 'object') continue;
+        if (
+            typeof mp.action === 'string' &&
+            typeof mp.label === 'string' &&
+            mp.grants &&
+            typeof mp.grants === 'object' &&
+            typeof mp.onChangeGrants === 'function'
+        ) {
+            const exactAction = normalizeExactGrantAction(mp.action);
+            if (!MERGEABLE_EXACT_ACTIONS.has(exactAction)) {
+                return null;
+            }
+            const scope = detectGlobalSectionScope(headerRowEl, curr);
+            return {
+                action: exactAction,
+                label: mp.label,
+                grants: mp.grants,
+                onChangeGrants: mp.onChangeGrants,
+                disabled: Boolean(mp.disabled),
+                scope,
+                fiber: curr
+            };
+        }
+    }
+
+    return null;
+}
+
+export function cloneProtoGrantsWithUpdate(origGrants, nextPlain) {
+    const src = origGrants && typeof origGrants === 'object' ? origGrants : {};
+    const proto = Object.getPrototypeOf(src);
+    const cloned = proto && proto !== Object.prototype
+        ? Object.assign(Object.create(proto), src)
+        : { ...src };
+
+    for (const sym of Object.getOwnPropertySymbols(src)) {
+        cloned[sym] = src[sym];
+    }
+
+    cloned.$typeName = src.$typeName || 'exa.codeium_common_pb.PermissionGrantsConfig';
+    cloned.allow = Array.isArray(nextPlain?.allow) ? [...nextPlain.allow] : [];
+    cloned.deny = Array.isArray(nextPlain?.deny) ? [...nextPlain.deny] : [];
+    cloned.ask = Array.isArray(nextPlain?.ask) ? [...nextPlain.ask] : [];
+    return cloned;
+}
+
+function cleanupGlobalPermissionMergeControls() {
+    document.querySelectorAll('.leviosa-global-perm-tools, .leviosa-global-merge-preview-box').forEach(el => el.remove());
+    document.querySelectorAll('[data-leviosa-global-perm-header]').forEach(el => el.removeAttribute('data-leviosa-global-perm-header'));
+    document.querySelectorAll('[data-leviosa-global-perm-shrink]').forEach(el => el.removeAttribute('data-leviosa-global-perm-shrink'));
+}
+
+function flashGlobalSectionStatus(toolsEl, text) {
+    const statusEl = toolsEl?.querySelector('[data-status-msg]');
+    if (!statusEl) return;
+    statusEl.textContent = text;
+    if (statusEl._clearTimer) clearTimeout(statusEl._clearTimer);
+    statusEl._clearTimer = setTimeout(() => {
+        if (statusEl.isConnected) statusEl.textContent = '';
+    }, 2800);
+}
+
+function getScopedRejectedEntriesForGlobalSection(scopeKey, exactAction) {
+    const normScope = scopeKey === 'remote' ? 'remote' : 'local';
+    const rawList = Array.isArray(globalRejectedMergeDirs[normScope]) ? globalRejectedMergeDirs[normScope] : [];
+    const allEntries = normalizeRejectedMergeDirsList(rawList)
+        .map(parseRejectedMergeDirEntry)
+        .filter(Boolean);
+    return exactAction
+        ? allEntries.filter(e => e.exactAction === '*' || e.exactAction === exactAction)
+        : allEntries;
+}
+
+export function maintainGlobalPermissionMergeControls() {
+    ensureStylesInjected();
+
+    const nativeBtns = document.querySelectorAll('div.shrink-0 > button');
+    if (nativeBtns.length === 0) return;
+
+    const processedHeaders = new Set();
+
+    nativeBtns.forEach(nativeBtn => {
+        if (nativeBtn.closest('.leviosa-global-perm-tools')) return;
+        const shrinkDiv = nativeBtn.parentElement;
+        const headerRowEl = shrinkDiv?.parentElement;
+        if (!shrinkDiv || !headerRowEl || processedHeaders.has(headerRowEl)) return;
+        processedHeaders.add(headerRowEl);
+
+        const ctx = extractNativeQrSectionContext(headerRowEl);
+        if (!ctx || ctx.disabled) {
+            if (shrinkDiv.hasAttribute('data-leviosa-global-perm-shrink')) {
+                shrinkDiv.removeAttribute('data-leviosa-global-perm-shrink');
+                shrinkDiv.querySelectorAll(':scope > .leviosa-global-perm-tools').forEach(el => el.remove());
+            }
+            if (headerRowEl.hasAttribute('data-leviosa-global-perm-header')) {
+                headerRowEl.removeAttribute('data-leviosa-global-perm-header');
+                headerRowEl.querySelectorAll(':scope > .leviosa-global-merge-preview-box').forEach(el => el.remove());
+            }
+            return;
+        }
+
+        const scopeKey = ctx.scope === 'remote' ? 'remote' : 'local';
+        const scopeRejectedList = Array.isArray(globalRejectedMergeDirs[scopeKey]) ? globalRejectedMergeDirs[scopeKey] : [];
+        const candidateGroups = detectMergeableGrantGroups(ctx.grants, scopeRejectedList, { filterAction: ctx.action });
+        const sectionRejectedEntries = getScopedRejectedEntriesForGlobalSection(scopeKey, ctx.action);
+
+        if (headerRowEl.getAttribute('data-leviosa-global-perm-header') !== 'true') {
+            headerRowEl.setAttribute('data-leviosa-global-perm-header', 'true');
+        }
+        if (shrinkDiv.getAttribute('data-leviosa-global-perm-shrink') !== 'true') {
+            shrinkDiv.setAttribute('data-leviosa-global-perm-shrink', 'true');
+        }
+
+        // Append tools container as lastChild of div.shrink-0 (React Add button stays childNodes[0])
+        let toolsEl = shrinkDiv.querySelector(':scope > .leviosa-global-perm-tools');
+        if (!toolsEl) {
+            toolsEl = document.createElement('div');
+            toolsEl.className = 'leviosa-global-perm-tools';
+            toolsEl.innerHTML = `
+                <span class="leviosa-global-merge-status" data-status-msg></span>
+                <button type="button" class="leviosa-perm-muted-icon-btn leviosa-global-rejected-btn" data-action="global-manage-rejected" title="查看或恢复已屏蔽合并的父目录" aria-label="查看或恢复已屏蔽父目录" style="display:none;width:28px;height:28px;border-radius:6px;">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="width:13px;height:13px;">
+                        <circle cx="12" cy="12" r="9"></circle>
+                        <line x1="5.7" y1="5.7" x2="18.3" y2="18.3"></line>
+                    </svg>
+                </button>
+                <button type="button" class="leviosa-global-merge-btn" data-action="global-detect-merge" data-has-candidates="false" title="检测并合并公共父路径" aria-label="合并路径">
+                    <span style="font-size:12px;line-height:1;pointer-events:none;">🪄</span>
+                    <span class="leviosa-global-merge-count" style="display:none;"></span>
+                </button>
+            `;
+            shrinkDiv.appendChild(toolsEl);
+        } else if (shrinkDiv.lastElementChild !== toolsEl) {
+            shrinkDiv.appendChild(toolsEl);
+        }
+
+        // Append preview box as lastChild of static KQ header row
+        let previewBox = headerRowEl.querySelector(':scope > .leviosa-global-merge-preview-box');
+        if (!previewBox) {
+            previewBox = document.createElement('div');
+            previewBox.className = 'leviosa-global-merge-preview-box';
+            previewBox.setAttribute('data-merge-preview-box', 'true');
+            previewBox.style.display = 'none';
+            headerRowEl.appendChild(previewBox);
+        } else if (headerRowEl.lastElementChild !== previewBox) {
+            headerRowEl.appendChild(previewBox);
+        }
+
+        const openRejectedPanel = () => {
+            const liveCtx = extractNativeQrSectionContext(headerRowEl);
+            if (!liveCtx) {
+                clearMergePreviewBoxState(previewBox);
+                return false;
+            }
+            const liveScope = liveCtx.scope === 'remote' ? 'remote' : 'local';
+            const entries = getScopedRejectedEntriesForGlobalSection(liveScope, liveCtx.action);
+            if (entries.length === 0) {
+                clearMergePreviewBoxState(previewBox);
+                return false;
+            }
+            previewBox.setAttribute('data-open-scope', liveScope);
+            previewBox.setAttribute('data-open-action', liveCtx.action);
+            return renderRejectedDirsBoxUI(previewBox, {
+                rejectedEntries: entries,
+                onClose: () => clearMergePreviewBoxState(previewBox),
+                onRestoreEntry: async (entry) => {
+                    const currentScopeList = normalizeRejectedMergeDirsList(globalRejectedMergeDirs[liveScope]);
+                    const nextScopeList = currentScopeList.filter(k => k !== entry.key);
+                    const res = await saveGlobalRejectedMergeDirsToWorker(liveScope, nextScopeList);
+                    if (!res || !res.success) {
+                        flashGlobalSectionStatus(toolsEl, `恢复失败: ${res?.error || 'Worker 请求错误'}`);
+                        return;
+                    }
+                    flashGlobalSectionStatus(toolsEl, '✓ 已恢复该父目录的合并检测');
+                    maintainGlobalPermissionMergeControls();
+                    if (!openRejectedPanel()) {
+                        clearMergePreviewBoxState(previewBox);
+                    }
+                }
+            });
+        };
+
+        const openMergePanel = () => {
+            const liveCtx = extractNativeQrSectionContext(headerRowEl);
+            if (!liveCtx) {
+                clearMergePreviewBoxState(previewBox);
+                return false;
+            }
+            const liveScope = liveCtx.scope === 'remote' ? 'remote' : 'local';
+            const liveRejected = Array.isArray(globalRejectedMergeDirs[liveScope]) ? globalRejectedMergeDirs[liveScope] : [];
+            const liveCandidates = detectMergeableGrantGroups(liveCtx.grants, liveRejected, { filterAction: liveCtx.action });
+            if (liveCandidates.length === 0) {
+                clearMergePreviewBoxState(previewBox);
+                return false;
+            }
+
+            previewBox.setAttribute('data-open-scope', liveScope);
+            previewBox.setAttribute('data-open-action', liveCtx.action);
+            return renderMergeCandidatesBoxUI(previewBox, {
+                candidateGroups: liveCandidates,
+                onCancel: () => clearMergePreviewBoxState(previewBox),
+                onRejectGroup: async (grp) => {
+                    const rejCtx = extractNativeQrSectionContext(headerRowEl) || liveCtx;
+                    const rejScope = rejCtx.scope === 'remote' ? 'remote' : 'local';
+                    const formatted = formatRejectedMergeDirEntry(
+                        grp.targetPath,
+                        grp.mode,
+                        grp.exactAction || rejCtx.action
+                    );
+                    const nextRejected = normalizeRejectedMergeDirsList([
+                        ...(globalRejectedMergeDirs[rejScope] || []),
+                        formatted
+                    ]);
+                    const res = await saveGlobalRejectedMergeDirsToWorker(rejScope, nextRejected);
+                    if (!res || !res.success) {
+                        flashGlobalSectionStatus(toolsEl, `屏蔽失败: ${res?.error || 'Worker 请求错误'}`);
+                        return;
+                    }
+                    maintainGlobalPermissionMergeControls();
+                    const hasMore = openMergePanel();
+                    flashGlobalSectionStatus(
+                        toolsEl,
+                        hasMore ? '✓ 已屏蔽该父目录，已刷新剩余候选' : '✓ 已屏蔽该父目录，后续不再合并到此层级'
+                    );
+                },
+                onConfirm: async (selectedGroups, uncheckedGroups) => {
+                    const confCtx = extractNativeQrSectionContext(headerRowEl);
+                    if (!confCtx || typeof confCtx.onChangeGrants !== 'function') {
+                        flashGlobalSectionStatus(toolsEl, '未能获取实时权限上下文');
+                        return;
+                    }
+                    const confScope = confCtx.scope === 'remote' ? 'remote' : 'local';
+
+                    if (uncheckedGroups.length > 0) {
+                        const newRejected = uncheckedGroups.map(g => formatRejectedMergeDirEntry(
+                            g.targetPath,
+                            g.mode,
+                            g.exactAction || confCtx.action
+                        ));
+                        const nextRejected = normalizeRejectedMergeDirsList([
+                            ...(globalRejectedMergeDirs[confScope] || []),
+                            ...newRejected
+                        ]);
+                        const rejRes = await saveGlobalRejectedMergeDirsToWorker(confScope, nextRejected);
+                        if (!rejRes || !rejRes.success) {
+                            flashGlobalSectionStatus(toolsEl, `保存屏蔽失败: ${rejRes?.error || 'Worker 请求错误'}`);
+                            return;
+                        }
+                    }
+
+                    if (selectedGroups.length === 0) {
+                        clearMergePreviewBoxState(previewBox);
+                        flashGlobalSectionStatus(toolsEl, '✓ 已记录拒绝合并的父目录');
+                        maintainGlobalPermissionMergeControls();
+                        return;
+                    }
+
+                    const origGrants = confCtx.grants || { allow: [], deny: [], ask: [] };
+                    const nextPlain = applySelectedMergeGroupsToGrants(origGrants, selectedGroups);
+                    const clonedGrants = cloneProtoGrantsWithUpdate(origGrants, nextPlain);
+
+                    const beforeCount = (origGrants.allow?.length || 0) + (origGrants.deny?.length || 0) + (origGrants.ask?.length || 0);
+                    const afterCount = nextPlain.allow.length + nextPlain.deny.length + nextPlain.ask.length;
+                    const reduced = Math.max(0, beforeCount - afterCount);
+
+                    await Promise.resolve(confCtx.onChangeGrants(clonedGrants));
+                    clearMergePreviewBoxState(previewBox);
+                    flashGlobalSectionStatus(
+                        toolsEl,
+                        uncheckedGroups.length > 0
+                            ? `✓ 已精简 ${reduced} 条规则（屏蔽 ${uncheckedGroups.length} 个父目录）`
+                            : `✓ 已完成合并，共精简 ${reduced} 条规则`
+                    );
+                    maintainGlobalPermissionMergeControls();
+                    setTimeout(() => maintainGlobalPermissionMergeControls(), 60);
+                }
+            });
+        };
+
+        if (!toolsEl._leviosaBound) {
+            toolsEl._leviosaBound = true;
+            toolsEl.addEventListener('mousedown', (e) => e.stopPropagation());
+            toolsEl.addEventListener('click', (e) => e.stopPropagation());
+
+            const rejBtn = toolsEl.querySelector('[data-action="global-manage-rejected"]');
+            const mergeBtn = toolsEl.querySelector('[data-action="global-detect-merge"]');
+
+            if (rejBtn) {
+                rejBtn.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (
+                        previewBox.getAttribute('data-merge-preview-open') === 'true' &&
+                        previewBox.getAttribute('data-preview-mode') === 'rejected'
+                    ) {
+                        clearMergePreviewBoxState(previewBox);
+                        return;
+                    }
+                    openRejectedPanel();
+                });
+            }
+
+            if (mergeBtn) {
+                mergeBtn.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (
+                        previewBox.getAttribute('data-merge-preview-open') === 'true' &&
+                        previewBox.getAttribute('data-preview-mode') === 'merge'
+                    ) {
+                        clearMergePreviewBoxState(previewBox);
+                        return;
+                    }
+                    if (!openMergePanel()) {
+                        flashGlobalSectionStatus(toolsEl, '✨ 未检测到可合并的公共父路径');
+                    }
+                });
+            }
+        }
+
+        const sig = JSON.stringify({
+            scope: scopeKey,
+            exactAction: ctx.action,
+            candidates: candidateGroups.map(g => `${g.id}:${g.sourceRules.length}`),
+            rejected: sectionRejectedEntries.map(e => e.key)
+        });
+
+        if (toolsEl.getAttribute('data-render-sig') !== sig) {
+            toolsEl.setAttribute('data-render-sig', sig);
+
+            const rejBtn = toolsEl.querySelector('[data-action="global-manage-rejected"]');
+            const mergeBtn = toolsEl.querySelector('[data-action="global-detect-merge"]');
+            const countEl = toolsEl.querySelector('.leviosa-global-merge-count');
+
+            if (rejBtn) {
+                if (sectionRejectedEntries.length > 0) {
+                    rejBtn.style.display = 'inline-flex';
+                    rejBtn.title = `已屏蔽 ${sectionRejectedEntries.length} 个合并父目录（点击查看或恢复）`;
+                } else {
+                    rejBtn.style.display = 'none';
+                }
+            }
+
+            if (mergeBtn) {
+                const hasCandidates = candidateGroups.length > 0;
+                mergeBtn.setAttribute('data-has-candidates', hasCandidates ? 'true' : 'false');
+                if (hasCandidates) {
+                    mergeBtn.title = `检测到 ${candidateGroups.length} 组可合并公共父路径（点击预览并合并）`;
+                    if (countEl) {
+                        countEl.style.display = 'inline-flex';
+                        countEl.textContent = String(candidateGroups.length);
+                    }
+                } else {
+                    mergeBtn.title = '未检测到可合并的公共父路径';
+                    if (countEl) {
+                        countEl.style.display = 'none';
+                        countEl.textContent = '';
+                    }
+                }
+            }
+        }
+
+        // Preserve open preview box without clobbering user checkboxes/state
+        if (previewBox.getAttribute('data-merge-preview-open') === 'true') {
+            const openScope = previewBox.getAttribute('data-open-scope');
+            const openAction = previewBox.getAttribute('data-open-action');
+            if ((openScope && openScope !== scopeKey) || (openAction && openAction !== ctx.action)) {
+                clearMergePreviewBoxState(previewBox);
+            }
+        }
+    });
+}
+
+/**
  * Main Initialization (with hot-reload cleanup hook)
  */
 export function initProjectPermissions() {
@@ -3673,11 +4482,12 @@ export function initProjectPermissions() {
     }
 
     window._leviosa_project_permissions_initialized = true;
-    console.log('🛡️ [Antigravity Mod] 正在初始化项目级文件与执行权限守护引擎 (Topbar Icon + Merge + Prompt Shield)...');
+    console.log('🛡️ [Antigravity Mod] 正在初始化项目级文件与执行权限守护引擎 (Topbar Icon + Scoped Merge + Global Merge + Prompt Shield)...');
 
-    // Clean up any legacy footer badge, stale popover, stale toast, or stale prompt buttons on re-init
+    // Clean up any legacy footer badge, stale popover, stale toast, stale global merge controls, or stale prompt buttons on re-init
     document.querySelectorAll('#leviosa-project-perm-badge, #leviosa-project-perm-popover, #leviosa-perm-toast, #leviosa-topbar-project-perm-btn, #leviosa-project-settings-perm-wrapper').forEach(el => el.remove());
     cleanupPromptShieldButtonsInScope(document);
+    cleanupGlobalPermissionMergeControls();
     popoverEl = null;
     isPopoverOpen = false;
 
@@ -3685,6 +4495,7 @@ export function initProjectPermissions() {
     maintainTopbarPermissionButton();
     maintainProjectSettingsCard();
     maintainPermissionPromptButtons();
+    maintainGlobalPermissionMergeControls();
 
     // 1. Load project permission configs from Worker & unlock conversation-scoped permissions for chat footer
     loadAllProjectsFromWorker().then(async () => {
@@ -3692,6 +4503,7 @@ export function initProjectPermissions() {
         maintainTopbarPermissionButton();
         maintainProjectSettingsCard();
         maintainPermissionPromptButtons();
+        maintainGlobalPermissionMergeControls();
         scanAndAutoApproveWaitingSteps();
     });
 
@@ -3705,6 +4517,7 @@ export function initProjectPermissions() {
             maintainTopbarPermissionButton();
             maintainProjectSettingsCard();
             maintainPermissionPromptButtons();
+            maintainGlobalPermissionMergeControls();
         });
     });
     observer.observe(document.body, { childList: true, subtree: true });
@@ -3730,6 +4543,7 @@ export function initProjectPermissions() {
         maintainTopbarPermissionButton();
         maintainProjectSettingsCard();
         maintainPermissionPromptButtons();
+        maintainGlobalPermissionMergeControls();
         scanAndAutoApproveWaitingSteps();
         if (isPopoverOpen && activeAnchorEl) {
             positionPopover(activeAnchorEl);
@@ -3788,5 +4602,6 @@ export function initProjectPermissions() {
         document.getElementById('leviosa-perm-toast')?.remove();
         document.getElementById('leviosa-project-perm-badge')?.remove();
         cleanupPromptShieldButtonsInScope(document);
+        cleanupGlobalPermissionMergeControls();
     };
 }

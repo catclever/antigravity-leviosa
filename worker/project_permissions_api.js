@@ -1,12 +1,14 @@
 /**
  * Antigravity Project-Level Permissions Worker API
  * Path: worker/project_permissions_api.js
- * Task ID: project_permissions_ux_merge_and_prompt_shield_077
+ * Task ID: scoped_merge_exclusions_and_global_permissions_merge_090
  *
  * Restores and manages per-project permission presets, granular execution/file/network policies,
- * project-scoped allow/deny/ask permission grants, and per-project rejected merge ancestor directories
+ * project-scoped allow/deny/ask permission grants, per-project & global scoped rejected merge ancestor directories
  * across ~/.gemini/config/projects/*.json and ~/.gemini/antigravity/project_permissions.json.
  */
+
+'use strict';
 
 const fs = require('fs');
 const path = require('path');
@@ -53,14 +55,143 @@ function writeJsonAtomic(filePath, data) {
     fs.renameSync(tmpPath, filePath);
 }
 
+function normalizeBareDirTarget(rawTarget, isUrlHint = false) {
+    const raw = String(rawTarget || '').trim();
+    if (!raw) return '';
+
+    const urlMatch = raw.match(/^(https?:\/\/[^\/]+)(\/.*)?$/i);
+    if (urlMatch) {
+        const origin = urlMatch[1].toLowerCase();
+        const strippedRest = (urlMatch[2] || '').replace(/(?:\/\*\*|\/\*|\/)+$/, '');
+        const segs = strippedRest.split('/').filter(Boolean);
+        return segs.length === 0 ? `${origin}/` : `${origin}/${segs.join('/')}/`;
+    }
+
+    const decoded = safeDecode(raw.replace(/^file:\/\//i, '')).trim();
+    if (!decoded) return '';
+
+    if (decoded.startsWith('~/') || decoded === '~' || decoded === '~/**' || decoded === '~/*') {
+        const stripped = decoded.replace(/(?:\/\*\*|\/\*|\/)+$/, '');
+        const sub = stripped === '~' ? '' : stripped.slice(2);
+        const segs = sub.split('/').filter(Boolean);
+        return segs.length === 0 ? '~/' : `~/${segs.join('/')}/`;
+    }
+
+    if (decoded.startsWith('/')) {
+        const stripped = decoded.replace(/(?:\/\*\*|\/\*|\/)+$/, '');
+        const segs = stripped.split('/').filter(Boolean);
+        return segs.length === 0 ? '/' : `/${segs.join('/')}/`;
+    }
+
+    const domainRegex = isUrlHint
+        ? /^([a-z0-9-]+(?:\.[a-z0-9-]+)*(?::\d+)?)(\/.*)?$/i
+        : /^([a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?)(\/.*)?$/i;
+    const domainMatch = decoded.match(domainRegex);
+    if (domainMatch) {
+        const host = domainMatch[1].toLowerCase();
+        const strippedRest = (domainMatch[2] || '').replace(/(?:\/\*\*|\/\*|\/)+$/, '');
+        const segs = strippedRest.split('/').filter(Boolean);
+        return segs.length === 0 ? `${host}/` : `${host}/${segs.join('/')}/`;
+    }
+
+    return decoded.replace(/\/+$/, '') + '/';
+}
+
+function normalizeRejectedActionToken(rawAction) {
+    const norm = String(rawAction || '').trim().toLowerCase();
+    switch (norm) {
+        case 'read':
+        case 'read_file':
+            return 'read_file';
+        case 'write':
+        case 'write_file':
+            return 'write_file';
+        case 'url':
+        case 'read_url':
+            return 'read_url';
+        case 'execute_url':
+            return 'execute_url';
+        case 'download_url':
+            return 'download_url';
+        case '*':
+            return '*';
+        default:
+            return norm || '*';
+    }
+}
+
+function normalizeSingleRejectedDir(dirVal) {
+    const raw = String(dirVal || '').trim();
+    if (!raw) return '';
+
+    const scopedMatch = raw.match(/^(allow|deny|ask|\*):([a-zA-Z_][a-zA-Z0-9_*-]*|\*):([\s\S]+)$/i);
+    if (scopedMatch) {
+        const mode = scopedMatch[1].toLowerCase();
+        const exactAction = normalizeRejectedActionToken(scopedMatch[2]);
+        const isUrlHint =
+            exactAction === 'read_url' ||
+            exactAction === 'execute_url' ||
+            exactAction === 'download_url';
+        const normDir = normalizeBareDirTarget(scopedMatch[3], isUrlHint);
+        if (!normDir) return '';
+        if (mode === '*' && exactAction === '*') {
+            return normDir;
+        }
+        return `${mode}:${exactAction}:${normDir}`;
+    }
+
+    return normalizeBareDirTarget(raw, false);
+}
+
+function normalizeRejectedMergeDirs(rawArr, canonicalArr) {
+    const source = Array.isArray(rawArr)
+        ? rawArr
+        : Array.isArray(canonicalArr)
+            ? canonicalArr
+            : [];
+    const out = [];
+    const seen = new Set();
+    for (const item of source) {
+        const norm = normalizeSingleRejectedDir(item);
+        if (norm && !seen.has(norm)) {
+            seen.add(norm);
+            out.push(norm);
+        }
+    }
+    return out;
+}
+
+function normalizeGlobalRejectedMergeDirs(rawObj) {
+    if (Array.isArray(rawObj)) {
+        return {
+            local: normalizeRejectedMergeDirs(rawObj, []),
+            remote: []
+        };
+    }
+    if (rawObj && typeof rawObj === 'object') {
+        return {
+            local: normalizeRejectedMergeDirs(rawObj.local, []),
+            remote: normalizeRejectedMergeDirs(rawObj.remote, [])
+        };
+    }
+    return { local: [], remote: [] };
+}
+
 function loadCanonicalStore(canonicalStorePath) {
     const data = readJsonSafe(canonicalStorePath, null);
     if (data && typeof data === 'object') {
         data.projects = data.projects && typeof data.projects === 'object' ? data.projects : {};
         data.byName = data.byName && typeof data.byName === 'object' ? data.byName : {};
+        data.globalRejectedMergeDirs = normalizeGlobalRejectedMergeDirs(data.globalRejectedMergeDirs);
         return data;
     }
-    return { version: 1, updatedAt: new Date().toISOString(), projects: {}, byName: {} };
+    return {
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        projects: {},
+        byName: {},
+        globalRejectedMergeDirs: { local: [], remote: [] }
+    };
 }
 
 function saveCanonicalStore(canonicalStorePath, store) {
@@ -139,55 +270,6 @@ function normalizeGrants(rawGrantsContainer, canonicalGrants) {
         deny: Array.from(new Set(deny.map(s => String(s).trim()).filter(Boolean))),
         ask: Array.from(new Set(ask.map(s => String(s).trim()).filter(Boolean)))
     };
-}
-
-function normalizeSingleRejectedDir(dirVal) {
-    const raw = String(dirVal || '').trim();
-    if (!raw) return '';
-
-    const urlMatch = raw.match(/^(https?:\/\/[^\/]+)(\/.*)?$/i);
-    if (urlMatch) {
-        const origin = urlMatch[1].toLowerCase();
-        const strippedRest = (urlMatch[2] || '').replace(/(?:\/\*\*|\/\*|\/)+$/, '');
-        const segs = strippedRest.split('/').filter(Boolean);
-        return segs.length === 0 ? `${origin}/` : `${origin}/${segs.join('/')}/`;
-    }
-
-    const decoded = safeDecode(raw.replace(/^file:\/\//i, '')).trim();
-    if (!decoded) return '';
-
-    if (decoded.startsWith('~/') || decoded === '~' || decoded === '~/**' || decoded === '~/*') {
-        const stripped = decoded.replace(/(?:\/\*\*|\/\*|\/)+$/, '');
-        const sub = stripped === '~' ? '' : stripped.slice(2);
-        const segs = sub.split('/').filter(Boolean);
-        return segs.length === 0 ? '~/' : `~/${segs.join('/')}/`;
-    }
-
-    if (decoded.startsWith('/')) {
-        const stripped = decoded.replace(/(?:\/\*\*|\/\*|\/)+$/, '');
-        const segs = stripped.split('/').filter(Boolean);
-        return segs.length === 0 ? '/' : `/${segs.join('/')}/`;
-    }
-
-    return decoded.replace(/\/+$/, '') + '/';
-}
-
-function normalizeRejectedMergeDirs(rawArr, canonicalArr) {
-    const source = Array.isArray(rawArr)
-        ? rawArr
-        : Array.isArray(canonicalArr)
-            ? canonicalArr
-            : [];
-    const out = [];
-    const seen = new Set();
-    for (const item of source) {
-        const norm = normalizeSingleRejectedDir(item);
-        if (norm && !seen.has(norm)) {
-            seen.add(norm);
-            out.push(norm);
-        }
-    }
-    return out;
 }
 
 function normalizeSettings(rawSettings, canonicalSettings, globalBaseline) {
@@ -326,7 +408,15 @@ function parseInputPayload(query = {}, body = {}) {
         body &&
         typeof body === 'object' &&
         Object.keys(body).length > 0 &&
-        (body.settings || body.permissionGrants || body.projectId || body.enabled !== undefined || body.rejectedMergeDirs !== undefined)
+        (
+            body.settings ||
+            body.permissionGrants ||
+            body.projectId ||
+            body.enabled !== undefined ||
+            body.rejectedMergeDirs !== undefined ||
+            body.globalRejectedMergeDirs !== undefined ||
+            body.scope !== undefined
+        )
     ) {
         return body;
     }
@@ -387,7 +477,34 @@ module.exports = async function(query = {}, body = {}) {
                 project: matched,
                 projects,
                 globalBaseline,
+                globalRejectedMergeDirs: canonicalStore.globalRejectedMergeDirs,
                 canonicalStorePath: CANONICAL_STORE_PATH
+            };
+        }
+
+        if (action === 'save_global_rejected') {
+            const payload = parseInputPayload(query, body);
+            const current = normalizeGlobalRejectedMergeDirs(canonicalStore.globalRejectedMergeDirs);
+
+            if (payload.globalRejectedMergeDirs !== undefined && payload.globalRejectedMergeDirs !== null && typeof payload.globalRejectedMergeDirs === 'object') {
+                canonicalStore.globalRejectedMergeDirs = normalizeGlobalRejectedMergeDirs(payload.globalRejectedMergeDirs);
+            } else {
+                const rawScope = payload.scope !== undefined ? payload.scope : query.scope;
+                const scopeKey = String(rawScope || '').trim().toLowerCase() === 'remote' ? 'remote' : 'local';
+                const nextScopeList = Array.isArray(payload.rejectedMergeDirs)
+                    ? normalizeRejectedMergeDirs(payload.rejectedMergeDirs, [])
+                    : current[scopeKey];
+                canonicalStore.globalRejectedMergeDirs = {
+                    local: scopeKey === 'local' ? nextScopeList : current.local,
+                    remote: scopeKey === 'remote' ? nextScopeList : current.remote
+                };
+            }
+
+            saveCanonicalStore(CANONICAL_STORE_PATH, canonicalStore);
+            return {
+                success: true,
+                action: 'save_global_rejected',
+                globalRejectedMergeDirs: canonicalStore.globalRejectedMergeDirs
             };
         }
 
@@ -565,7 +682,8 @@ module.exports = async function(query = {}, body = {}) {
                 action: 'save',
                 project: updatedProject,
                 projects: allProjects,
-                globalBaseline
+                globalBaseline,
+                globalRejectedMergeDirs: canonicalStore.globalRejectedMergeDirs
             };
         }
 
@@ -582,3 +700,5 @@ module.exports = async function(query = {}, body = {}) {
 };
 
 module.exports.normalizeRejectedMergeDirs = normalizeRejectedMergeDirs;
+module.exports.normalizeGlobalRejectedMergeDirs = normalizeGlobalRejectedMergeDirs;
+module.exports.normalizeSingleRejectedDir = normalizeSingleRejectedDir;
