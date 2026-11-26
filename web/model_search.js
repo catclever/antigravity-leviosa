@@ -3294,11 +3294,11 @@ export function initModelSearch() {
         isQuotaOpen = true;
         syncQuotaBtnActive();
 
-        if (quotaCache && Date.now() - quotaCache.fetchedAt < QUOTA_CACHE_TTL_MS) {
+        if (quotaCache?.summary) {
             renderQuotaSummary(quotaCache.summary);
-        } else {
-            fetchAndRenderQuota({ forceRefresh: false });
+            positionQuotaOverlay(trigger);
         }
+        fetchAndRenderQuota({ forceRefresh: true });
     }
 
     function closeQuotaPanel({ restoreFocus = false } = {}) {
