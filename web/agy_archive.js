@@ -353,6 +353,83 @@ function safeUnlink(filePath) {
 }
 
 /**
+ * Authoritatively checks via `trajectory_metadata_blob.data` whether `<uuid>.db`
+ * is a main conversation (lacking protobuf field 5 parent_id and field 17 nesting_depth >= 1).
+ */
+function isMainConversationDb(uuid) {
+    if (!isValidUuid(uuid)) return false;
+    const dbFile = path.join(WORKSPACE_ROOT, 'conversations', `${uuid}.db`);
+    if (!fs.existsSync(dbFile)) return false;
+    try {
+        const uriBase = 'file:' + dbFile.replace(/\?/g, '%3F').replace(/#/g, '%23');
+        const hexOut = execFileSync(
+            'sqlite3',
+            [`${uriBase}?mode=ro&immutable=1`, "SELECT hex(data) FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1;"],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+        ).trim();
+        if (!hexOut) return false;
+        const buf = Buffer.from(hexOut, 'hex');
+        let pos = 0;
+        let hasParent = false;
+        let hasSubDepth = false;
+        const readVarint = () => {
+            let val = 0n;
+            let shift = 0n;
+            while (pos < buf.length) {
+                const b = BigInt(buf[pos++]);
+                val |= (b & 0x7fn) << shift;
+                if ((b & 0x80n) === 0n) return val;
+                shift += 7n;
+            }
+            throw new Error('eof');
+        };
+        while (pos < buf.length) {
+            const key = readVarint();
+            const fieldNum = Number(key >> 3n);
+            const wireType = Number(key & 0x7n);
+            if (wireType === 0) {
+                const v = readVarint();
+                if (fieldNum === 17 && v >= 1n) hasSubDepth = true;
+            } else if (wireType === 1) {
+                pos += 8;
+            } else if (wireType === 2) {
+                const len = Number(readVarint());
+                const slice = buf.subarray(pos, pos + len);
+                pos += len;
+                if (fieldNum === 5 && isValidUuid(slice.toString('utf8').trim())) hasParent = true;
+            } else if (wireType === 5) {
+                pos += 4;
+            } else {
+                break;
+            }
+        }
+        return !hasParent && !hasSubDepth;
+    } catch (e) {
+        return false;
+    }
+}
+
+function unlinkConversationArtifacts(targetUuid) {
+    if (!isValidUuid(targetUuid)) return;
+    const convDir = path.join(WORKSPACE_ROOT, 'conversations');
+    for (const suffix of ['.db', '.db-wal', '.db-shm', '.pb']) {
+        safeUnlink(path.join(convDir, `${targetUuid}${suffix}`));
+    }
+    safeUnlink(path.join(WORKSPACE_ROOT, 'annotations', `${targetUuid}.pbtxt`));
+    const presenceDir = path.join(WORKSPACE_ROOT, 'presence');
+    if (fs.existsSync(presenceDir)) {
+        try {
+            const lowerPrefix = targetUuid.toLowerCase();
+            for (const entry of fs.readdirSync(presenceDir)) {
+                if (entry.toLowerCase().startsWith(lowerPrefix)) {
+                    safeUnlink(path.join(presenceDir, entry));
+                }
+            }
+        } catch (e) {}
+    }
+}
+
+/**
  * Queries `conversation_summaries` for `<uuid>` BEFORE deep clean deletes parent SQLite rows,
  * returning `{ title, project, sqliteMeta }` so cold restore can re-hydrate `conversation_summaries`.
  */
@@ -950,14 +1027,18 @@ async function handleDeepClean(uuid, title, project, options = {}) {
     }
 
     // 3. Deep Tarball Packaging
+    const dbFilePath = path.join(WORKSPACE_ROOT, 'conversations', `${uuid}.db`);
+    const dbWalPath = `${dbFilePath}-wal`;
+    const dbShmPath = `${dbFilePath}-shm`;
     const pbFilePath = path.join(WORKSPACE_ROOT, 'conversations', `${uuid}.pb`);
     const targetBrain = path.join(BRAIN_DIR, uuid);
     const archiveFiles = fs.existsSync(ARCHIVES_DIR) ? fs.readdirSync(ARCHIVES_DIR) : [];
     const shallowTarballs = archiveFiles.filter(f => f.startsWith(`${uuid}_shallow_`) && f.endsWith('.tar.gz'));
 
+    const hasDb = fs.existsSync(dbFilePath);
     const hasPb = fs.existsSync(pbFilePath);
     const hasBrain = fs.existsSync(targetBrain);
-    const hasParentFiles = hasPb || hasBrain || shallowTarballs.length > 0;
+    const hasParentFiles = hasDb || hasPb || hasBrain || shallowTarballs.length > 0;
 
     let deepTarballName = null;
     let deepTarballPath = null;
@@ -988,11 +1069,30 @@ async function handleDeepClean(uuid, title, project, options = {}) {
             }
         }
     } else {
+        if (hasDb) {
+            try {
+                execFileSync('sqlite3', [dbFilePath, 'PRAGMA wal_checkpoint(TRUNCATE);'], {
+                    stdio: ['ignore', 'pipe', 'ignore']
+                });
+            } catch (ckptErr) {
+                log(`[Antigravity Mod] WAL checkpoint warning (non-fatal): ${ckptErr.message}`);
+            }
+        }
+
         const timestamp = Date.now();
         deepTarballName = `${uuid}_deep_${timestamp}.tar.gz`;
         deepTarballPath = path.join(ARCHIVES_DIR, deepTarballName);
 
         const tarArgs = ['-czf', deepTarballPath];
+        if (hasDb) {
+            tarArgs.push('-C', WORKSPACE_ROOT, `conversations/${uuid}.db`);
+            if (fs.existsSync(dbWalPath) && fs.statSync(dbWalPath).size > 0) {
+                tarArgs.push('-C', WORKSPACE_ROOT, `conversations/${uuid}.db-wal`);
+            }
+            if (fs.existsSync(dbShmPath) && fs.statSync(dbShmPath).size > 0) {
+                tarArgs.push('-C', WORKSPACE_ROOT, `conversations/${uuid}.db-shm`);
+            }
+        }
         if (hasPb) tarArgs.push('-C', WORKSPACE_ROOT, `conversations/${uuid}.pb`);
         if (hasBrain) tarArgs.push('-C', WORKSPACE_ROOT, `brain/${uuid}`);
         for (const file of shallowTarballs) {
@@ -1013,6 +1113,23 @@ async function handleDeepClean(uuid, title, project, options = {}) {
             if (!stat.size || stat.size <= 0) {
                 safeUnlink(deepTarballPath);
                 throw new Error('Deep tarball size is 0 bytes');
+            }
+
+            const tarListing = execFileSync('tar', ['-tzf', deepTarballPath], {
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'pipe'],
+                maxBuffer: 20 * 1024 * 1024
+            });
+            const tarEntries = new Set(
+                tarListing.split(/\r?\n/).map(s => s.trim().replace(/^\.\//, '')).filter(Boolean)
+            );
+            if (hasDb && !tarEntries.has(`conversations/${uuid}.db`)) {
+                safeUnlink(deepTarballPath);
+                throw new Error(`Tar verification failed: missing conversations/${uuid}.db in ${deepTarballName}`);
+            }
+            if (hasPb && !tarEntries.has(`conversations/${uuid}.pb`)) {
+                safeUnlink(deepTarballPath);
+                throw new Error(`Tar verification failed: missing conversations/${uuid}.pb in ${deepTarballName}`);
             }
 
             sizeBytes = stat.size;
@@ -1045,10 +1162,16 @@ async function handleDeepClean(uuid, title, project, options = {}) {
     }
 
     // 4. Cascading Physical & DB Cleanup (ONLY reached after tar succeeded & verified > 0 bytes, or purgeParent with 0 local files)
+    const cleanedSubagents = [];
     for (const subUuid of subagentUuids) {
         if (!isValidUuid(subUuid) || subUuid.toLowerCase() === uuid.toLowerCase()) continue;
+        if (isMainConversationDb(subUuid)) {
+            log(`[Antigravity Mod] [Protected Main] Skipping main session in subagent list: ${subUuid}`);
+            continue;
+        }
         safeRmRf(path.join(BRAIN_DIR, subUuid));
-        safeUnlink(path.join(WORKSPACE_ROOT, 'conversations', `${subUuid}.pb`));
+        unlinkConversationArtifacts(subUuid);
+        cleanedSubagents.push(subUuid);
     }
 
     const removedTmpLogs = cleanTaskExecutionLogs(linkedTaskIds);
@@ -1056,9 +1179,9 @@ async function handleDeepClean(uuid, title, project, options = {}) {
     // Always remove parent brain/<uuid> once safely inside deep tarball
     safeRmRf(targetBrain);
 
-    const dbUuidsToPurge = [...subagentUuids];
+    const dbUuidsToPurge = [...cleanedSubagents];
     if (purgeParent) {
-        safeUnlink(pbFilePath);
+        unlinkConversationArtifacts(uuid);
         dbUuidsToPurge.push(uuid);
     }
 
@@ -1094,7 +1217,7 @@ async function handleDeepClean(uuid, title, project, options = {}) {
         sizeBytes,
         sha256,
         purgedParent: purgeParent,
-        cleanedSubagents: subagentUuids,
+        cleanedSubagents,
         linkedTaskIds,
         removedTmpLogs,
         autoOffloadSpawned
@@ -1845,6 +1968,37 @@ function handleRestore(uuid, options = {}) {
             }
         }
 
+        const restoredDbPath = path.join(WORKSPACE_ROOT, 'conversations', `${uuid}.db`);
+        const restoredDb = fs.existsSync(restoredDbPath);
+        const restoredPb = fs.existsSync(path.join(WORKSPACE_ROOT, 'conversations', `${uuid}.pb`));
+        const restoredBrain = fs.existsSync(restoredBrainDir);
+
+        if (restoredDb) {
+            try {
+                const now = new Date();
+                fs.utimesSync(restoredDbPath, now, now);
+            } catch (touchErr) {
+                log(`[Restore] Warning: failed to update mtime for ${restoredDbPath}: ${touchErr.message}`);
+            }
+        }
+
+        if (!restoredDb && !restoredPb) {
+            const missingMsg = 'Archive tarball is missing conversation trajectory data (.db/.pb); refusing to create ghost SQLite entry';
+            if (jsonOutput) {
+                console.log(JSON.stringify({
+                    success: false,
+                    error: missingMsg,
+                    uuid,
+                    tarball: tarballName,
+                    restoredDb: false,
+                    restoredPb: false
+                }));
+            } else {
+                console.error(`[Restore] ❌ ${missingMsg} (${uuid}, ${tarballName})`);
+            }
+            process.exit(1);
+        }
+
         // Update archive_index.json with restoredAt (preserving sqliteMeta)
         const latestIndex = loadIndex();
         if (!latestIndex[uuid]) {
@@ -1866,8 +2020,6 @@ function handleRestore(uuid, options = {}) {
         saveIndex(latestIndex);
 
         const rehydratedSqlite = rehydrateSqliteOnRestore(uuid, latestIndex[uuid]);
-        const restoredPb = fs.existsSync(path.join(WORKSPACE_ROOT, 'conversations', `${uuid}.pb`));
-        const restoredBrain = fs.existsSync(restoredBrainDir);
 
         const payload = {
             success: true,
@@ -1876,6 +2028,7 @@ function handleRestore(uuid, options = {}) {
             downloadedFromRemote,
             sizeBytes: actualSize,
             sha256: actualSha256,
+            restoredDb,
             restoredPb,
             restoredBrain,
             nestedShallowsRestored,
@@ -1886,7 +2039,7 @@ function handleRestore(uuid, options = {}) {
         if (jsonOutput) {
             console.log(JSON.stringify(payload));
         } else {
-            log(`[Restore] ✅ Cold restore complete for ${uuid} (pb=${restoredPb}, brain=${restoredBrain}, nestedShallow=${nestedShallowsRestored}, sqlite=${rehydratedSqlite}).`);
+            log(`[Restore] ✅ Cold restore complete for ${uuid} (db=${restoredDb}, pb=${restoredPb}, brain=${restoredBrain}, nestedShallow=${nestedShallowsRestored}, sqlite=${rehydratedSqlite}).`);
         }
     } catch (err) {
         if (jsonOutput) {

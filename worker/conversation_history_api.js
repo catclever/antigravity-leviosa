@@ -286,6 +286,37 @@ module.exports = async function(query) {
                 }
             } catch (e) {}
 
+            // Scan local conversation trajectory data across IDE & CLI directories
+            const localConvSet = new Set();
+            let convDirScanned = false;
+            const convDirsToScan = [
+                path.join(workspaceRoot, 'conversations'),
+                process.env.AGY_CLI_CONVERSATIONS_DIR || path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations')
+            ];
+            for (const cDir of convDirsToScan) {
+                if (!fs.existsSync(cDir)) continue;
+                try {
+                    for (const fname of fs.readdirSync(cDir)) {
+                        if (fname.endsWith('.db') || fname.endsWith('.pb')) {
+                            const stem = fname.slice(0, -3).toLowerCase();
+                            if (isValidUuid(stem)) localConvSet.add(stem);
+                        }
+                    }
+                    convDirScanned = true;
+                } catch (e) {}
+            }
+
+            // Pre-load archive_index.json so missing-DB rows backed by deep archives can surface cleanly for cold restore
+            let archiveIndex = null;
+            if (fs.existsSync(archivesIndexPath)) {
+                try {
+                    const parsedIdx = JSON.parse(fs.readFileSync(archivesIndexPath, 'utf-8'));
+                    if (parsedIdx && typeof parsedIdx === 'object') {
+                        archiveIndex = parsedIdx;
+                    }
+                } catch (e) {}
+            }
+
             const projectMap = new Map();
             const allItems = [];
             let totalCount = 0;
@@ -299,6 +330,14 @@ module.exports = async function(query) {
                     if (parts.length < 7) continue;
 
                     const [conversation_id, rawTitle, status, not_fully_idle, workspace_uris, last_mod, archived, clean_preview] = parts;
+                    const lowerCid = conversation_id.toLowerCase();
+                    const hasLocalData = !convDirScanned || localConvSet.has(lowerCid);
+                    const archEntry = archiveIndex ? (archiveIndex[conversation_id] || archiveIndex[lowerCid]) : null;
+                    if (!hasLocalData && archEntry && typeof archEntry === 'object' && archEntry.deepArchive) {
+                        allDbUuidSet.delete(lowerCid);
+                        continue;
+                    }
+
                     const projectName = extractProjectName(workspace_uris);
                     const isRunning = status === 'CASCADE_RUN_STATUS_RUNNING' || not_fully_idle === '1';
                     const isArchived = String(archived).trim() === '1';
@@ -312,6 +351,7 @@ module.exports = async function(query) {
                         archived: isArchived,
                         coldArchived: false,
                         localEvicted: false,
+                        dataMissing: !hasLocalData,
                         lastModTime: last_mod,
                         relativeTime: formatRelativeTime(last_mod)
                     };
@@ -331,9 +371,8 @@ module.exports = async function(query) {
             }
 
             // Merge cold-archived conversations from archive_index.json when filter === 'all' || filter === 'archived'
-            if ((filter === 'all' || filter === 'archived') && fs.existsSync(archivesIndexPath)) {
+            if ((filter === 'all' || filter === 'archived') && archiveIndex) {
                 try {
-                    const archiveIndex = JSON.parse(fs.readFileSync(archivesIndexPath, 'utf-8'));
                     if (archiveIndex && typeof archiveIndex === 'object') {
                         const searchLower = search ? search.toLowerCase() : '';
                         for (const [uuid, entry] of Object.entries(archiveIndex)) {
