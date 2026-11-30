@@ -1,3 +1,5 @@
+'use strict';
+
 /**
  * KitiGravity Companion Terminal Remote-Control API
  * Path: worker/antigravity_kitty_api.js
@@ -41,6 +43,8 @@ const SHELL_NAMES = new Set([
     'login'
 ]);
 
+const KITTY_INSTALLED_CACHE_TTL_MS = 60 * 1000;
+
 // In-memory chunk buffer for large commands: uploadId -> { chunks, received, total, timestamp }
 const CHUNK_SESSIONS = new Map();
 
@@ -76,7 +80,8 @@ function createDefaultDeps() {
             launchOsWinDelayMs: 180,
             launchTabDelayMs: 220,
             cdDelayMs: 100,
-            execEnterDelayMs: 40
+            execEnterDelayMs: 40,
+            kittyLsTimeoutMs: 1000
         }
     };
 }
@@ -149,28 +154,67 @@ function resolveBinary(candidates, deps) {
  *    Detection relies on standard macOS Homebrew / Applications paths or system PATH. If custom paths are used,
  *    they should be registered in KITTEN_CANDIDATES / KITTY_CANDIDATES.
  */
-function isKittyInstalled(deps) {
-    // Check fixed candidates
+function isKittyInstalled(deps = createDefaultDeps()) {
+    const useCache = deps.fs === fs && deps.spawnSync === childProcess.spawnSync;
+    if (useCache) {
+        const cached = globalThis.__leviosaKittyInstalledCache;
+        if (cached && (Date.now() - cached.ts) < KITTY_INSTALLED_CACHE_TTL_MS) {
+            return cached.installed;
+        }
+    }
+
+    let found = false;
+
+    // 1. Check fixed absolute candidates
     for (const cand of KITTEN_CANDIDATES) {
         try {
-            if (cand.includes('/') && deps.fs.existsSync(cand)) return true;
+            if (cand.includes('/') && deps.fs.existsSync(cand)) {
+                found = true;
+                break;
+            }
         } catch (e) {}
     }
-    for (const cand of KITTY_CANDIDATES) {
+    if (!found) {
+        for (const cand of KITTY_CANDIDATES) {
+            try {
+                if (cand.includes('/') && deps.fs.existsSync(cand)) {
+                    found = true;
+                    break;
+                }
+            } catch (e) {}
+        }
+    }
+
+    // 2. Check system PATH via fs.existsSync (zero subprocess spawn)
+    const rawPath = process.env.PATH || '';
+    if (!found && rawPath.trim()) {
+        const pathDirs = rawPath.split(path.delimiter).filter(Boolean);
+        for (const dir of pathDirs) {
+            try {
+                if (deps.fs.existsSync(path.join(dir, 'kitten')) || deps.fs.existsSync(path.join(dir, 'kitty'))) {
+                    found = true;
+                    break;
+                }
+            } catch (e) {}
+        }
+    } else if (!found) {
+        // Only fallback to spawnSync('which', ...) if process.env.PATH is unset/empty
         try {
-            if (cand.includes('/') && deps.fs.existsSync(cand)) return true;
+            const res = deps.spawnSync('which', ['kitten'], { encoding: 'utf-8', timeout: 1000 });
+            if (res && res.status === 0 && res.stdout && res.stdout.trim()) found = true;
         } catch (e) {}
+        if (!found) {
+            try {
+                const res = deps.spawnSync('which', ['kitty'], { encoding: 'utf-8', timeout: 1000 });
+                if (res && res.status === 0 && res.stdout && res.stdout.trim()) found = true;
+            } catch (e) {}
+        }
     }
-    // Check system PATH
-    try {
-        const res = deps.spawnSync('which', ['kitten'], { encoding: 'utf-8', timeout: 1000 });
-        if (res && res.status === 0 && res.stdout && res.stdout.trim()) return true;
-    } catch (e) {}
-    try {
-        const res = deps.spawnSync('which', ['kitty'], { encoding: 'utf-8', timeout: 1000 });
-        if (res && res.status === 0 && res.stdout && res.stdout.trim()) return true;
-    } catch (e) {}
-    return false;
+
+    if (useCache) {
+        globalThis.__leviosaKittyInstalledCache = { installed: found, ts: Date.now() };
+    }
+    return found;
 }
 
 function loadCompanionState(deps) {
@@ -373,7 +417,9 @@ function resolveProjectContext(query, deps) {
         }
     }
 
-    const projectConfigs = readProjectsJsonConfigs(deps);
+    // Avoid scanning ~/.gemini/config/projects/*.json unnecessarily when none of project/uuid/cwd is supplied
+    const hasContextInput = Boolean(rawProject || uuid || rawCwd);
+    const projectConfigs = hasContextInput ? readProjectsJsonConfigs(deps) : [];
     const allProjectPaths = [];
     const addDir = (p) => {
         if (!p) return;
@@ -472,17 +518,19 @@ function resolveProjectContext(query, deps) {
     let displayProjName = baseProjectName;
     if (!displayProjName) {
         const probePaths = [targetCwd, ...allProjectPaths].filter(Boolean);
-        for (const cfg of projectConfigs) {
-            if (!cfg.name) continue;
-            const hit = probePaths.some(probe =>
-                cfg.paths.some(root => probe === root || probe.startsWith(root + '/'))
-            );
-            if (hit) {
-                displayProjName = cfg.name;
-                for (const p of cfg.paths) {
-                    addDir(p);
+        if (probePaths.length > 0) {
+            for (const cfg of projectConfigs) {
+                if (!cfg.name) continue;
+                const hit = probePaths.some(probe =>
+                    cfg.paths.some(root => probe === root || probe.startsWith(root + '/'))
+                );
+                if (hit) {
+                    displayProjName = cfg.name;
+                    for (const p of cfg.paths) {
+                        addDir(p);
+                    }
+                    break;
                 }
-                break;
             }
         }
     }
@@ -528,7 +576,8 @@ function runKitten(kittenBin, sockAddr, subArgs, deps, options = {}) {
 }
 
 function fetchKittyLs(kittenBin, sockAddr, deps) {
-    const res = runKitten(kittenBin, sockAddr, ['ls'], deps, { timeout: 2500 });
+    const timeout = (deps && deps.timings && deps.timings.kittyLsTimeoutMs) || 1000;
+    const res = runKitten(kittenBin, sockAddr, ['ls'], deps, { timeout });
     if (!res || res.error || res.status !== 0 || !res.stdout) {
         return null;
     }
@@ -843,6 +892,19 @@ function findFallbackIdleWindow(targetOsWin, encodedUuid, excludeWinId) {
 async function executeKittyApi(query = {}, deps = createDefaultDeps()) {
     const action = String(query.action || 'summon').trim();
     const installed = isKittyInstalled(deps);
+    const probeOnly =
+        query.probeOnly === '1' ||
+        query.probeOnly === 'true' ||
+        query.probeOnly === true;
+
+    if (action === 'installed' || (action === 'status' && probeOnly)) {
+        return {
+            success: true,
+            action,
+            installed: Boolean(installed),
+            probeOnly: true
+        };
+    }
 
     if (action === 'send_chunk') {
         if (!installed) {
@@ -1178,7 +1240,7 @@ async function executeKittyApi(query = {}, deps = createDefaultDeps()) {
     }
 
     // === action === 'send' ===
-    let candidateWin = selectCandidateWindow(targetOsWin, ctx.encodedUuid);
+    const candidateWin = selectCandidateWindow(targetOsWin, ctx.encodedUuid);
     if (!candidateWin) {
         return {
             success: false,

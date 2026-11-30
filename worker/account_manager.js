@@ -1,3 +1,5 @@
+'use strict';
+
 /**
  * Antigravity Multi-Account Archive & Switch Backend
  * Path: worker/account_manager.js
@@ -9,8 +11,11 @@ const os = require('os');
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
-const { spawn, spawnSync, execSync } = require('child_process');
+const util = require('util');
+const { spawn, spawnSync, execFile } = require('child_process');
 const { URL, URLSearchParams } = require('url');
+
+const execFileAsync = util.promisify(execFile);
 
 const ACCOUNTS_DIR = path.join(os.homedir(), '.gemini/.accounts');
 const JETSKI_TOKEN_PATH = path.join(os.homedir(), '.gemini/jetski-standalone-oauth-token');
@@ -19,6 +24,10 @@ const LS_LOG_PATH = path.join(os.homedir(), 'Library/Logs/Antigravity/language_s
 const KEYRING_SERVICE = 'gemini';
 const KEYRING_ACCOUNT = 'antigravity';
 const KEYRING_PREFIX = 'go-keyring-base64:';
+
+const KEYCHAIN_MISS_TTL_MS = 30 * 1000;
+const PROXY_LIST_CACHE_TTL_MS = 60 * 1000;
+const PROFILE_ENRICH_CACHE_TTL_MS = 10 * 60 * 1000;
 
 const _b64 = (s) => Buffer.from(s, 'base64').toString('utf8');
 
@@ -124,12 +133,18 @@ function findAccountFile(email) {
 
 // ------------------ Network & Proxy Utilities ------------------
 
-function getProxyList() {
+async function getProxyListAsync() {
+    const cached = globalThis.__leviosaProxyListCache;
+    if (cached && Array.isArray(cached.list) && (Date.now() - cached.ts) < PROXY_LIST_CACHE_TTL_MS) {
+        return [...cached.list];
+    }
+
     const list = [];
     const envProxy = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy || process.env.HTTP_PROXY || process.env.http_proxy;
     let scutilProxy = null;
     try {
-        const out = execSync("scutil --proxy", { encoding: "utf-8", timeout: 1000 });
+        const { stdout } = await execFileAsync("scutil", ["--proxy"], { encoding: "utf-8", timeout: 1000 });
+        const out = stdout || "";
         const httpsEnable = /HTTPSEnable\s*:\s*1/.test(out);
         const httpEnable = /HTTPEnable\s*:\s*1/.test(out);
         const hostMatch = out.match(/HTTPSProxy\s*:\s*([^\s]+)/) || out.match(/HTTPProxy\s*:\s*([^\s]+)/);
@@ -143,6 +158,8 @@ function getProxyList() {
     if (scutilProxy) list.push(scutilProxy);
     if (envProxy && !list.includes(envProxy)) list.push(envProxy);
     list.push(null); // direct
+
+    globalThis.__leviosaProxyListCache = { ts: Date.now(), list: [...list] };
     return list;
 }
 
@@ -153,6 +170,39 @@ function sendHttpRequest(targetUrl, options = {}, postData = null, proxyStr = nu
         if (!headers['Host'] && !headers['host']) {
             headers['Host'] = dest.hostname;
         }
+        const timeoutMs = options.timeoutMs || 5000;
+
+        let settled = false;
+        let activeHandle = null;
+        let hardTimer = null;
+
+        const cleanupTimer = () => {
+            if (hardTimer) {
+                clearTimeout(hardTimer);
+                hardTimer = null;
+            }
+        };
+
+        const finishResolve = (val) => {
+            if (settled) return;
+            settled = true;
+            cleanupTimer();
+            resolve(val);
+        };
+
+        const finishReject = (err) => {
+            if (settled) return;
+            settled = true;
+            cleanupTimer();
+            if (activeHandle && typeof activeHandle.destroy === 'function') {
+                try { activeHandle.destroy(); } catch (e) {}
+            }
+            reject(err);
+        };
+
+        hardTimer = setTimeout(() => {
+            finishReject(new Error(`HTTP request timeout after ${timeoutMs}ms`));
+        }, timeoutMs);
 
         const doDirect = () => {
             const req = https.request({
@@ -161,14 +211,22 @@ function sendHttpRequest(targetUrl, options = {}, postData = null, proxyStr = nu
                 path: dest.pathname + dest.search,
                 method: options.method || "GET",
                 headers: headers,
+                timeout: timeoutMs,
                 rejectUnauthorized: false
             }, res => {
                 let data = "";
                 res.setEncoding("utf-8");
                 res.on("data", c => data += c);
-                res.on("end", () => resolve({ statusCode: res.statusCode, body: data }));
+                res.on("error", finishReject);
+                res.on("end", () => finishResolve({ statusCode: res.statusCode, body: data }));
             });
-            req.on("error", reject);
+            activeHandle = req;
+            req.setTimeout(timeoutMs, () => {
+                const err = new Error(`Direct HTTPS request timeout after ${timeoutMs}ms`);
+                req.destroy(err);
+                finishReject(err);
+            });
+            req.on("error", finishReject);
             if (postData) req.write(postData);
             req.end();
         };
@@ -180,44 +238,75 @@ function sendHttpRequest(targetUrl, options = {}, postData = null, proxyStr = nu
             host: proxy.hostname,
             port: proxy.port || 80,
             method: "CONNECT",
-            path: `${dest.hostname}:${dest.port || 443}`
+            path: `${dest.hostname}:${dest.port || 443}`,
+            timeout: timeoutMs
+        });
+        activeHandle = connectReq;
+
+        connectReq.setTimeout(timeoutMs, () => {
+            const err = new Error(`Proxy CONNECT timeout after ${timeoutMs}ms`);
+            connectReq.destroy(err);
+            finishReject(err);
         });
 
         connectReq.on("connect", (res, socket) => {
+            if (settled) {
+                try { socket.destroy(); } catch (e) {}
+                return;
+            }
             if (res.statusCode !== 200) {
-                return reject(new Error(`Proxy CONNECT failed with status: ${res.statusCode}`));
+                try { socket.destroy(); } catch (e) {}
+                return finishReject(new Error(`Proxy CONNECT failed with status: ${res.statusCode}`));
             }
             const tlsSocket = tls.connect({
                 socket: socket,
                 servername: dest.hostname,
                 rejectUnauthorized: false
             }, () => {
+                if (settled) {
+                    try { tlsSocket.destroy(); } catch (e) {}
+                    return;
+                }
                 const req = http.request({
                     hostname: dest.hostname,
                     path: dest.pathname + dest.search,
                     method: options.method || "GET",
                     headers: headers,
+                    timeout: timeoutMs,
                     createConnection: () => tlsSocket
                 }, res => {
                     let data = "";
                     res.setEncoding("utf-8");
                     res.on("data", c => data += c);
-                    res.on("end", () => resolve({ statusCode: res.statusCode, body: data }));
+                    res.on("error", finishReject);
+                    res.on("end", () => finishResolve({ statusCode: res.statusCode, body: data }));
                 });
-                req.on("error", reject);
+                activeHandle = req;
+                req.setTimeout(timeoutMs, () => {
+                    const err = new Error(`Proxied HTTP request timeout after ${timeoutMs}ms`);
+                    req.destroy(err);
+                    finishReject(err);
+                });
+                req.on("error", finishReject);
                 if (postData) req.write(postData);
                 req.end();
             });
-            tlsSocket.on("error", reject);
+            activeHandle = tlsSocket;
+            tlsSocket.setTimeout(timeoutMs, () => {
+                const err = new Error(`TLS socket timeout after ${timeoutMs}ms`);
+                tlsSocket.destroy(err);
+                finishReject(err);
+            });
+            tlsSocket.on("error", finishReject);
         });
 
-        connectReq.on("error", reject);
+        connectReq.on("error", finishReject);
         connectReq.end();
     });
 }
 
 async function requestWithFallback(targetUrl, options = {}, postData = null) {
-    const proxies = getProxyList();
+    const proxies = await getProxyListAsync();
     let lastErr = null;
     for (const p of proxies) {
         try {
@@ -234,7 +323,7 @@ async function requestWithFallback(targetUrl, options = {}, postData = null) {
     throw lastErr || new Error("All request attempts failed");
 }
 
-async function refreshOAuthToken(refreshToken, clientType = "consumer") {
+async function refreshOAuthToken(refreshToken, clientType = "consumer", reqOptions = {}) {
     const clientInfo = getOAuthClient(clientType);
     const params = new URLSearchParams();
     params.append("client_id", clientInfo.client_id);
@@ -245,6 +334,7 @@ async function refreshOAuthToken(refreshToken, clientType = "consumer") {
     const postData = params.toString();
     const res = await requestWithFallback(TOKEN_URL, {
         method: "POST",
+        timeoutMs: reqOptions.timeoutMs,
         headers: {
             "Content-Type": "application/x-www-form-urlencoded",
             "Content-Length": Buffer.byteLength(postData)
@@ -257,9 +347,10 @@ async function refreshOAuthToken(refreshToken, clientType = "consumer") {
     return JSON.parse(res.body);
 }
 
-async function fetchUserInfo(accessToken) {
+async function fetchUserInfo(accessToken, reqOptions = {}) {
     const res = await requestWithFallback(USERINFO_URL, {
         method: "GET",
+        timeoutMs: reqOptions.timeoutMs,
         headers: {
             "Authorization": `Bearer ${accessToken}`,
             "Accept": "application/json"
@@ -439,7 +530,7 @@ function findRichUserStatusTemplate() {
 }
 
 function buildUserStatusProto(name, email, avatarUrl, existingUserStatusB64 = null) {
-    let templateB64 = (existingUserStatusB64 && existingUserStatusB64.length > 500)
+    const templateB64 = (existingUserStatusB64 && existingUserStatusB64.length > 500)
         ? existingUserStatusB64
         : findRichUserStatusTemplate();
 
@@ -660,13 +751,20 @@ function readJetskiStoredToken() {
             if (raw) {
                 const parsed = JSON.parse(raw);
                 if (parsed && parsed.token && (parsed.token.refresh_token || parsed.token.access_token)) {
+                    globalThis.__leviosaKeychainMissTs = 0;
                     return parsed;
                 }
             }
         } catch (e) {}
     }
 
-    // 2. Fallback to macOS Keychain (service="gemini", account="antigravity")
+    // 2. Negative cache for missing Keychain entries to avoid repeated 2s subprocess spawns
+    const missTs = globalThis.__leviosaKeychainMissTs;
+    if (missTs && (Date.now() - missTs) < KEYCHAIN_MISS_TTL_MS) {
+        return null;
+    }
+
+    // 3. Fallback to macOS Keychain (service="gemini", account="antigravity")
     try {
         const res = spawnSync("security", ["find-generic-password", "-s", KEYRING_SERVICE, "-a", KEYRING_ACCOUNT, "-w"], {
             encoding: "utf-8",
@@ -679,15 +777,18 @@ function readJetskiStoredToken() {
             }
             const parsed = JSON.parse(secret);
             if (parsed && parsed.token && (parsed.token.refresh_token || parsed.token.access_token)) {
+                globalThis.__leviosaKeychainMissTs = 0;
                 return parsed;
             }
         }
     } catch (e) {}
 
+    globalThis.__leviosaKeychainMissTs = Date.now();
     return null;
 }
 
 function writeJetskiStoredToken(storedToken) {
+    globalThis.__leviosaKeychainMissTs = 0;
     const jsonStr = JSON.stringify(storedToken);
 
     // 1. Write ~/.gemini/jetski-standalone-oauth-token (mode 0600)
@@ -780,7 +881,7 @@ function getActiveAccountInfo() {
         for (const f of files) {
             try {
                 const item = JSON.parse(fs.readFileSync(path.join(ACCOUNTS_DIR, f), "utf-8"));
-                const isMatch = email 
+                const isMatch = email
                     ? (item.email && normalizeEmail(item.email) === normalizeEmail(email))
                     : (refreshToken && item.refresh_token && item.refresh_token === refreshToken);
                 if (isMatch) {
@@ -1028,21 +1129,36 @@ function readSortedAccountsList(active) {
     };
 }
 
-async function enrichActiveAccountProfile(active) {
+async function enrichActiveAccountProfile(active, options = {}) {
     if (!active || active.picture) return active;
+
+    const emailKey = normalizeEmail(active.email);
+    if (!(globalThis.__leviosaProfileEnrichCache instanceof Map)) {
+        globalThis.__leviosaProfileEnrichCache = new Map();
+    }
+    const cache = globalThis.__leviosaProfileEnrichCache;
+    if (emailKey) {
+        const lastAttempt = cache.get(emailKey);
+        if (lastAttempt && (Date.now() - lastAttempt) < PROFILE_ENRICH_CACHE_TTL_MS) {
+            return active;
+        }
+        cache.set(emailKey, Date.now());
+    }
+
+    const reqOpts = options.timeoutMs ? { timeoutMs: options.timeoutMs } : {};
     try {
         let userInfo = null;
         if (active.apiKey) {
             try {
-                userInfo = await fetchUserInfo(active.apiKey);
+                userInfo = await fetchUserInfo(active.apiKey, reqOpts);
             } catch (e) {
                 userInfo = null;
             }
         }
         if (!userInfo && active.refresh_token) {
-            const tokenRes = await refreshOAuthToken(active.refresh_token, active.client_type || "consumer");
+            const tokenRes = await refreshOAuthToken(active.refresh_token, active.client_type || "consumer", reqOpts);
             if (tokenRes && tokenRes.access_token) {
-                userInfo = await fetchUserInfo(tokenRes.access_token);
+                userInfo = await fetchUserInfo(tokenRes.access_token, reqOpts);
             }
         }
         if (userInfo) {
@@ -1055,7 +1171,7 @@ async function enrichActiveAccountProfile(active) {
 
 // ------------------ Export Contract ------------------
 
-module.exports = async function(query = {}) {
+const handler = async function(query = {}) {
     const action = safeDecode(query.action) || "list";
 
     try {
@@ -1067,7 +1183,7 @@ module.exports = async function(query = {}) {
                 // Automatically sync/archive the currently logged-in account so its latest refresh_token & id_token are preserved
                 if (active && active.email && active.refresh_token) {
                     try {
-                        await enrichActiveAccountProfile(active);
+                        await enrichActiveAccountProfile(active, { timeoutMs: 3000 });
                         archiveAccountData(active);
                     } catch (e) {}
                 }
@@ -1343,3 +1459,14 @@ module.exports = async function(query = {}) {
         };
     }
 };
+
+handler._internals = {
+    getProxyListAsync,
+    sendHttpRequest,
+    readJetskiStoredToken,
+    writeJetskiStoredToken,
+    enrichActiveAccountProfile,
+    getActiveAccountInfo
+};
+
+module.exports = handler;

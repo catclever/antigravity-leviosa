@@ -798,7 +798,13 @@ async function getCachedActive() {
  * Inspects DOM and injects Change account button next to Settings "Sign Out" button
  */
 function tryInjectSettingsChangeButton() {
-    const buttons = Array.from(document.querySelectorAll('button'));
+    if (document.getElementById('leviosa-change-account-btn')) return;
+
+    const settingsNav = document.querySelector('button[data-testid^="settings-nav-item-"]');
+    if (!settingsNav) return;
+
+    const settingsRoot = settingsNav.closest('[role="dialog"], div[style*="container-type: size"]') || document;
+    const buttons = Array.from(settingsRoot.querySelectorAll('button'));
     const signOutBtn = buttons.find(b => b.textContent.trim() === 'Sign Out');
     if (!signOutBtn) return;
 
@@ -904,8 +910,25 @@ export function initAccountLoginInject() {
         return;
     }
 
-    // Auto-sync currently logged-in account (if any) into ~/.gemini/.accounts/
-    callAccountApi({ action: 'list' }).catch(() => {});
+    // Auto-sync currently logged-in account (if any) into ~/.gemini/.accounts/ (deferred 4s + 5m sessionStorage throttle)
+    setTimeout(() => {
+        try {
+            const syncKey = 'leviosa_account_synced_ts';
+            const lastSync = typeof sessionStorage !== 'undefined' ? Number(sessionStorage.getItem(syncKey) || 0) : 0;
+            if (lastSync && (Date.now() - lastSync < 5 * 60 * 1000)) {
+                return;
+            }
+            callAccountApi({ action: 'list' })
+                .then((res) => {
+                    if (res && res.success && typeof sessionStorage !== 'undefined') {
+                        try { sessionStorage.setItem(syncKey, String(Date.now())); } catch (e) {}
+                    }
+                })
+                .catch(() => {});
+        } catch (e) {
+            callAccountApi({ action: 'list' }).catch(() => {});
+        }
+    }, 4000);
 
     // Listen for Escape key to close modal
     document.addEventListener('keydown', (e) => {
@@ -915,9 +938,18 @@ export function initAccountLoginInject() {
     // Try initial injection
     tryInjectAll();
 
-    // Observe dynamic DOM changes (e.g. navigation / modal appearance)
+    // Observe dynamic DOM changes (e.g. navigation / modal appearance) with rAF throttling
+    let rafId = null;
+    const scheduleInject = () => {
+        if (rafId) return;
+        rafId = requestAnimationFrame(() => {
+            rafId = null;
+            tryInjectAll();
+        });
+    };
+
     const observer = new MutationObserver(() => {
-        tryInjectAll();
+        scheduleInject();
     });
 
     observer.observe(document.body, {

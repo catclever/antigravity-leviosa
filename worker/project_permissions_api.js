@@ -1,11 +1,14 @@
 /**
- * Antigravity Project-Level Permissions Worker API
+ * Antigravity Project-Level Permissions & MCP Isolation Worker API
  * Path: worker/project_permissions_api.js
- * Task ID: scoped_merge_exclusions_and_global_permissions_merge_090
+ * Task ID: subagent_mcp_isolation_auto_allow_094
  *
  * Restores and manages per-project permission presets, granular execution/file/network policies,
- * project-scoped allow/deny/ask permission grants, per-project & global scoped rejected merge ancestor directories
- * across ~/.gemini/config/projects/*.json and ~/.gemini/antigravity/project_permissions.json.
+ * project-scoped allow/deny/ask permission grants, per-project & global scoped rejected merge ancestor directories,
+ * and per-project MCP server isolation policies via orthogonal whole-server mcp(<server>/*) deny rules
+ * (plus auto-allow mcp(<server>/*) rules for enabled subagent-private MCP servers)
+ * across ~/.gemini/config/projects/*.json, ~/.gemini/antigravity/project_permissions.json,
+ * and ~/.gemini/antigravity/project_mcp.json.
  */
 
 'use strict';
@@ -17,12 +20,21 @@ const os = require('os');
 const DEFAULT_PROJECTS_DIR = path.join(os.homedir(), '.gemini/config/projects');
 const DEFAULT_GLOBAL_CONFIG_PATH = path.join(os.homedir(), '.gemini/config/config.json');
 const DEFAULT_CANONICAL_STORE_PATH = path.join(os.homedir(), '.gemini/antigravity/project_permissions.json');
+const DEFAULT_MCP_STORE_PATH = path.join(os.homedir(), '.gemini/antigravity/project_mcp.json');
+const DEFAULT_MCP_CONFIG_PATH = path.join(os.homedir(), '.gemini/config/mcp_config.json');
+const DEFAULT_PLUGINS_DIR = path.join(os.homedir(), '.gemini/config/plugins');
+
+const MCP_DISCOVERY_CACHE_TTL_MS = 10 * 1000;
+const PERM_RECONCILE_CACHE_TTL_MS = 15 * 1000;
 
 function resolveStorePaths() {
     return {
         PROJECTS_DIR: process.env.LEVIOSA_TEST_PROJECTS_DIR || DEFAULT_PROJECTS_DIR,
         GLOBAL_CONFIG_PATH: process.env.LEVIOSA_TEST_GLOBAL_CONFIG_PATH || DEFAULT_GLOBAL_CONFIG_PATH,
-        CANONICAL_STORE_PATH: process.env.LEVIOSA_TEST_CANONICAL_STORE_PATH || DEFAULT_CANONICAL_STORE_PATH
+        CANONICAL_STORE_PATH: process.env.LEVIOSA_TEST_CANONICAL_STORE_PATH || DEFAULT_CANONICAL_STORE_PATH,
+        MCP_STORE_PATH: process.env.LEVIOSA_TEST_MCP_STORE_PATH || DEFAULT_MCP_STORE_PATH,
+        MCP_CONFIG_PATH: process.env.LEVIOSA_TEST_MCP_CONFIG_PATH || DEFAULT_MCP_CONFIG_PATH,
+        PLUGINS_DIR: process.env.LEVIOSA_TEST_PLUGINS_DIR || DEFAULT_PLUGINS_DIR
     };
 }
 
@@ -199,6 +211,791 @@ function saveCanonicalStore(canonicalStorePath, store) {
     writeJsonAtomic(canonicalStorePath, store);
 }
 
+/**
+ * Canonical MCP Policy Store & Discovery Helpers
+ */
+function sortServerNamesAlphabetically(namesIterable) {
+    const arr = Array.from(new Set(
+        Array.from(namesIterable || [])
+            .map(s => String(s || '').trim())
+            .filter(Boolean)
+    ));
+    arr.sort((a, b) => {
+        const cmp = a.toLowerCase().localeCompare(b.toLowerCase());
+        if (cmp !== 0) return cmp;
+        return a < b ? -1 : a > b ? 1 : 0;
+    });
+    return arr;
+}
+
+function sanitizeMcpComponent(val) {
+    return String(val || '').trim().replace(/[^a-zA-Z0-9_-]+/g, '_');
+}
+
+function loadMcpStore(mcpStorePath) {
+    const data = readJsonSafe(mcpStorePath, null);
+    if (data && typeof data === 'object') {
+        const rawPolicies = (data.serverPolicies && typeof data.serverPolicies === 'object') ? data.serverPolicies : {};
+        const normalizedPolicies = {};
+        for (const [k, v] of Object.entries(rawPolicies)) {
+            const cleanName = String(k || '').trim();
+            if (!cleanName) continue;
+            normalizedPolicies[cleanName] = {
+                defaultEnabled: v && typeof v === 'object' ? v.defaultEnabled !== false : true
+            };
+        }
+
+        // Populate knownServers strictly from data.knownServers when present (fall back to
+        // serverPolicies keys only if knownServers is missing) so pruned/inactive servers
+        // with remembered defaultEnabled=false policies do not resurrect as phantom rows.
+        const rawKnownSource = Array.isArray(data.knownServers)
+            ? data.knownServers
+            : Object.keys(normalizedPolicies);
+        const knownServers = sortServerNamesAlphabetically(rawKnownSource);
+        for (const srv of knownServers) {
+            if (!normalizedPolicies[srv]) {
+                normalizedPolicies[srv] = { defaultEnabled: true };
+            }
+        }
+
+        return {
+            version: data.version || 1,
+            updatedAt: data.updatedAt || new Date().toISOString(),
+            knownServers,
+            serverPolicies: normalizedPolicies,
+            projects: data.projects && typeof data.projects === 'object' ? data.projects : {},
+            byName: data.byName && typeof data.byName === 'object' ? data.byName : {}
+        };
+    }
+
+    return {
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        knownServers: [],
+        serverPolicies: {},
+        projects: {},
+        byName: {}
+    };
+}
+
+function saveMcpStore(mcpStorePath, store) {
+    store.version = store.version || 1;
+    store.updatedAt = new Date().toISOString();
+    writeJsonAtomic(mcpStorePath, store);
+}
+
+function parseYamlScalar(rawVal) {
+    let s = String(rawVal || '').trim();
+    if (!s) return '';
+    if (s.startsWith('"')) {
+        let out = '';
+        for (let i = 1; i < s.length; i++) {
+            if (s[i] === '\\' && i + 1 < s.length) {
+                out += s[i + 1];
+                i++;
+            } else if (s[i] === '"') {
+                return out.trim();
+            } else {
+                out += s[i];
+            }
+        }
+        return out.trim();
+    }
+    if (s.startsWith("'")) {
+        let out = '';
+        for (let i = 1; i < s.length; i++) {
+            if (s[i] === "'" && s[i + 1] === "'") {
+                out += "'";
+                i++;
+            } else if (s[i] === "'") {
+                return out.trim();
+            } else {
+                out += s[i];
+            }
+        }
+        return out.trim();
+    }
+    const commentIdx = s.search(/(?:^|\s)#/);
+    if (commentIdx !== -1) {
+        s = s.slice(0, commentIdx);
+    }
+    return s.trim();
+}
+
+function parseInlineYamlObjectFields(rawObjStr) {
+    const trimmed = String(rawObjStr || '').trim();
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) return {};
+    const fields = {};
+    // Split on top-level commas outside quotes
+    const parts = [];
+    let curr = '';
+    let quoteChar = '';
+    for (let i = 0; i < inner.length; i++) {
+        const ch = inner[i];
+        if (quoteChar) {
+            curr += ch;
+            if (ch === '\\' && quoteChar === '"' && i + 1 < inner.length) {
+                curr += inner[++i];
+            } else if (ch === quoteChar) {
+                quoteChar = '';
+            }
+        } else if (ch === '"' || ch === "'") {
+            quoteChar = ch;
+            curr += ch;
+        } else if (ch === ',') {
+            parts.push(curr);
+            curr = '';
+        } else {
+            curr += ch;
+        }
+    }
+    if (curr.trim()) parts.push(curr);
+
+    for (const part of parts) {
+        const colonIdx = part.indexOf(':');
+        if (colonIdx === -1) continue;
+        const key = parseYamlScalar(part.slice(0, colonIdx)).toLowerCase();
+        const val = parseYamlScalar(part.slice(colonIdx + 1));
+        if (key) fields[key] = val;
+    }
+    return fields;
+}
+
+/**
+ * Defensive zero-dependency YAML frontmatter parser for custom agent markdown files.
+ * Extracts top-level `name`, `disabled`, and `mcpServers` sequence (or mapping) entries.
+ */
+function parseAgentMarkdownMcpServers(markdownText, fallbackAgentName = '') {
+    const fallbackName = String(fallbackAgentName || '').trim();
+    const emptyResult = { agentName: fallbackName, servers: [] };
+    if (typeof markdownText !== 'string' || !markdownText.trim()) {
+        return emptyResult;
+    }
+
+    const normalized = markdownText.replace(/^\uFEFF/, '');
+    const fmMatch = normalized.match(/^[ \t]*---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+    if (!fmMatch) {
+        return emptyResult;
+    }
+
+    const lines = fmMatch[1].split(/\r?\n/);
+    let agentName = fallbackName;
+    let agentDisabled = false;
+    let inMcpServers = false;
+    let mcpMode = null; // 'sequence' | 'map'
+    let mcpItemIndent = null;
+    let currentItem = null;
+    let currentPropIndent = null;
+    const rawItems = [];
+
+    const flushCurrentItem = () => {
+        if (currentItem) {
+            rawItems.push(currentItem);
+            currentItem = null;
+            currentPropIndent = null;
+        }
+    };
+
+    const applyFieldToCurrentItem = (rawKey, rawVal) => {
+        if (!currentItem) return;
+        const key = parseYamlScalar(rawKey).toLowerCase();
+        const val = parseYamlScalar(rawVal);
+        if (key === 'name') {
+            currentItem.name = val;
+        } else if (key === 'disabled') {
+            currentItem.disabled = val.toLowerCase() === 'true';
+        }
+    };
+
+    for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+
+        const leadingMatch = rawLine.match(/^[ \t]*/);
+        const indent = leadingMatch ? leadingMatch[0].replace(/\t/g, '  ').length : 0;
+
+        if (inMcpServers) {
+            // Top-level key (indent 0 and not a YAML sequence item) ends the mcpServers block
+            if (indent === 0 && !trimmed.startsWith('-')) {
+                flushCurrentItem();
+                inMcpServers = false;
+                mcpMode = null;
+                mcpItemIndent = null;
+            } else {
+                const seqMatch = rawLine.match(/^[ \t]*-(?:[ \t]+(.*))?$/);
+                if (mcpMode === null) {
+                    if (seqMatch) {
+                        mcpMode = 'sequence';
+                        mcpItemIndent = indent;
+                    } else if (indent > 0 && trimmed.includes(':')) {
+                        mcpMode = 'map';
+                        mcpItemIndent = indent;
+                    } else {
+                        continue;
+                    }
+                }
+
+                if (mcpMode === 'sequence') {
+                    if (seqMatch && indent === mcpItemIndent) {
+                        flushCurrentItem();
+                        currentItem = { name: '', disabled: false };
+                        currentPropIndent = null;
+
+                        const rest = String(seqMatch[1] || '').trim();
+                        if (rest && !rest.startsWith('#')) {
+                            const inlineObj = parseInlineYamlObjectFields(rest);
+                            if (inlineObj) {
+                                if (inlineObj.name) currentItem.name = inlineObj.name;
+                                if (inlineObj.disabled && inlineObj.disabled.toLowerCase() === 'true') {
+                                    currentItem.disabled = true;
+                                }
+                            } else {
+                                const kvMatch = rest.match(/^([^:#]+):(.*)$/);
+                                if (kvMatch) {
+                                    applyFieldToCurrentItem(kvMatch[1], kvMatch[2]);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (currentItem && indent > mcpItemIndent) {
+                        // Only inspect direct properties of the current sequence object,
+                        // ignoring nested blocks such as `args:` items or `env:` keys.
+                        if (currentPropIndent === null && !trimmed.startsWith('-')) {
+                            currentPropIndent = indent;
+                        }
+                        if (currentPropIndent !== null && indent === currentPropIndent && !trimmed.startsWith('-')) {
+                            const kvMatch = trimmed.match(/^([^:#]+):(.*)$/);
+                            if (kvMatch) {
+                                applyFieldToCurrentItem(kvMatch[1], kvMatch[2]);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if (mcpMode === 'map') {
+                    if (indent === mcpItemIndent && !trimmed.startsWith('-')) {
+                        const kvMatch = trimmed.match(/^([^:#]+):(.*)$/);
+                        if (kvMatch) {
+                            flushCurrentItem();
+                            const srvKey = parseYamlScalar(kvMatch[1]);
+                            const restVal = String(kvMatch[2] || '').trim();
+                            currentItem = { name: srvKey, disabled: false };
+                            currentPropIndent = null;
+                            if (restVal) {
+                                const inlineObj = parseInlineYamlObjectFields(restVal);
+                                if (inlineObj) {
+                                    if (inlineObj.name) currentItem.name = inlineObj.name;
+                                    if (inlineObj.disabled && inlineObj.disabled.toLowerCase() === 'true') {
+                                        currentItem.disabled = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (currentItem && indent > mcpItemIndent) {
+                        if (currentPropIndent === null && !trimmed.startsWith('-')) {
+                            currentPropIndent = indent;
+                        }
+                        if (currentPropIndent !== null && indent === currentPropIndent && !trimmed.startsWith('-')) {
+                            const kvMatch = trimmed.match(/^([^:#]+):(.*)$/);
+                            if (kvMatch) {
+                                const key = parseYamlScalar(kvMatch[1]).toLowerCase();
+                                const val = parseYamlScalar(kvMatch[2]);
+                                if (key === 'disabled') {
+                                    currentItem.disabled = val.toLowerCase() === 'true';
+                                } else if (key === 'name' && val) {
+                                    currentItem.name = val;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Top-level frontmatter key
+        if (indent === 0) {
+            const topKv = trimmed.match(/^([^:#]+):(.*)$/);
+            if (!topKv) continue;
+            const key = parseYamlScalar(topKv[1]).toLowerCase();
+            const rawVal = String(topKv[2] || '').trim();
+            if (key === 'name') {
+                const parsedName = parseYamlScalar(rawVal);
+                if (parsedName) agentName = parsedName;
+            } else if (key === 'disabled') {
+                agentDisabled = parseYamlScalar(rawVal).toLowerCase() === 'true';
+            } else if (key === 'mcpservers') {
+                const scalarVal = parseYamlScalar(rawVal);
+                if (!scalarVal || scalarVal === '') {
+                    inMcpServers = true;
+                    mcpMode = null;
+                    mcpItemIndent = null;
+                    currentItem = null;
+                    currentPropIndent = null;
+                }
+            }
+        }
+    }
+
+    flushCurrentItem();
+
+    if (agentDisabled) {
+        return { agentName, servers: [] };
+    }
+
+    const seen = new Set();
+    const servers = [];
+    for (const item of rawItems) {
+        if (!item || item.disabled === true) continue;
+        const cleanName = String(item.name || '').trim();
+        if (!cleanName || seen.has(cleanName)) continue;
+        seen.add(cleanName);
+        servers.push(cleanName);
+    }
+
+    return { agentName, servers };
+}
+
+function collectAgentMarkdownFiles(agentsDir) {
+    const found = [];
+    if (!agentsDir || !fs.existsSync(agentsDir)) return found;
+    let entries = [];
+    try {
+        entries = fs.readdirSync(agentsDir);
+    } catch (e) {
+        return found;
+    }
+
+    for (const entry of entries) {
+        const entryPath = path.join(agentsDir, entry);
+        let stat = null;
+        try {
+            stat = fs.statSync(entryPath);
+        } catch (e) {
+            continue;
+        }
+        if (stat.isFile() && /\.md$/i.test(entry)) {
+            found.push({
+                filePath: entryPath,
+                fallbackAgentName: path.basename(entry, path.extname(entry))
+            });
+        } else if (stat.isDirectory()) {
+            const nestedAgentPath = path.join(entryPath, 'agent.md');
+            try {
+                if (fs.existsSync(nestedAgentPath) && fs.statSync(nestedAgentPath).isFile()) {
+                    found.push({
+                        filePath: nestedAgentPath,
+                        fallbackAgentName: entry
+                    });
+                }
+            } catch (e) {}
+        }
+    }
+    return found;
+}
+
+/**
+ * Bug Fix Documentation:
+ * 1. Specific Problem Fixed:
+ *    When a plugin (e.g. plugin.json name="gemini-api") declared an MCP server key sharing a hyphenated
+ *    prefix (e.g. "gemini-api-docs"), the previous `!serverKey.startsWith(\`${pluginPrefix}-\`)` guard
+ *    treated it as already prefixed and emitted a phantom unprefixed server name ("gemini-api-docs")
+ *    alongside the live LanguageServer name ("gemini-api_gemini-api-docs").
+ * 2. Resolution Logic:
+ *    Always join `${pluginPrefix}_${sanitizeMcpComponent(serverKey)}` (only skipping prefixing if the
+ *    key already begins with `${pluginPrefix}_`), matching Antigravity Go's PluginMcpServerName convention.
+ *    Extended in Task 094 to also scan custom agent markdown frontmatter (`agents/<file>.md` and
+ *    `agents/<dir>/agent.md`) across enabled plugins and standalone `~/.gemini/config/agents` for
+ *    subagent-private MCP servers with global-wins scope precedence.
+ * 3. Caveats for Subsequent Development:
+ *    Live `GetMcpServerStates` remains authoritative for global runtime names; `discoverConfiguredMcpServersWithMeta()`
+ *    must never re-introduce hyphen-prefix exemptions or downgrade a `'global'` server to `'subagent'`.
+ */
+function discoverConfiguredMcpServersWithMeta(mcpConfigPath, globalConfigPath, pluginsDir) {
+    const discovered = new Set();
+    const serverMeta = {};
+
+    // 1. Standalone mcp_config.json (global scope)
+    const mcpCfg = readJsonSafe(mcpConfigPath, null);
+    if (mcpCfg && mcpCfg.mcpServers && typeof mcpCfg.mcpServers === 'object') {
+        for (const [rawKey, entry] of Object.entries(mcpCfg.mcpServers)) {
+            const serverKey = String(rawKey || '').trim();
+            if (!serverKey) continue;
+            if (entry && typeof entry === 'object' && entry.disabled === true) continue;
+            discovered.add(serverKey);
+            serverMeta[serverKey] = { scope: 'global' };
+        }
+    }
+
+    // 2. Installed enabled plugins (1 level deep in pluginsDir)
+    const globalCfg = readJsonSafe(globalConfigPath, {}) || {};
+    const enabledPluginAgentDirs = [];
+    if (pluginsDir && fs.existsSync(pluginsDir)) {
+        let entries = [];
+        try {
+            entries = fs.readdirSync(pluginsDir);
+        } catch (e) {
+            entries = [];
+        }
+
+        for (const dirName of entries) {
+            const subDirPath = path.join(pluginsDir, dirName);
+            let isDir = false;
+            try {
+                isDir = fs.statSync(subDirPath).isDirectory();
+            } catch (e) {
+                isDir = false;
+            }
+            if (!isDir) continue;
+
+            const pluginJsonPath = path.join(subDirPath, 'plugin.json');
+            const pluginMcpPath = path.join(subDirPath, 'mcp_config.json');
+            const pluginAgentsDir = path.join(subDirPath, 'agents');
+            const hasPluginJson = fs.existsSync(pluginJsonPath);
+            const pluginJson = hasPluginJson ? readJsonSafe(pluginJsonPath, null) : null;
+
+            const globalPluginEntry = globalCfg?.plugins && typeof globalCfg.plugins === 'object'
+                ? globalCfg.plugins[dirName]
+                : undefined;
+            const isEnabled = (globalPluginEntry && typeof globalPluginEntry.enabled === 'boolean')
+                ? globalPluginEntry.enabled
+                : (pluginJson && typeof pluginJson === 'object' ? pluginJson.disabled !== true : true);
+            if (!isEnabled) continue;
+
+            if (fs.existsSync(pluginAgentsDir)) {
+                enabledPluginAgentDirs.push({
+                    agentsDir: pluginAgentsDir,
+                    pluginName: String((pluginJson && typeof pluginJson === 'object' && pluginJson.name) || dirName).trim()
+                });
+            }
+
+            if (!hasPluginJson || !fs.existsSync(pluginMcpPath)) continue;
+            const pluginMcp = readJsonSafe(pluginMcpPath, null);
+            if (!pluginJson || typeof pluginJson !== 'object' || !pluginMcp || typeof pluginMcp !== 'object') continue;
+
+            const pluginPrefix = sanitizeMcpComponent(pluginJson.name || dirName);
+            const pluginServers = pluginMcp.mcpServers;
+            if (!pluginServers || typeof pluginServers !== 'object') continue;
+
+            for (const [rawKey, entry] of Object.entries(pluginServers)) {
+                const serverKey = String(rawKey || '').trim();
+                if (!serverKey) continue;
+                if (entry && typeof entry === 'object' && entry.disabled === true) continue;
+
+                const sanitizedKey = sanitizeMcpComponent(serverKey) || serverKey;
+                let finalName = sanitizedKey;
+                if (pluginPrefix && !sanitizedKey.startsWith(`${pluginPrefix}_`)) {
+                    finalName = `${pluginPrefix}_${sanitizedKey}`;
+                }
+                discovered.add(finalName);
+                serverMeta[finalName] = { scope: 'global' };
+            }
+        }
+    }
+
+    // 3. Subagent-private MCP servers declared in custom agent markdown frontmatter
+    //    Scan AFTER global discovery so global-wins precedence is strictly guaranteed.
+    const agentScanSources = [...enabledPluginAgentDirs];
+    if (mcpConfigPath) {
+        const standaloneAgentsDir = path.join(path.dirname(mcpConfigPath), 'agents');
+        if (fs.existsSync(standaloneAgentsDir)) {
+            agentScanSources.push({
+                agentsDir: standaloneAgentsDir,
+                pluginName: ''
+            });
+        }
+    }
+
+    for (const source of agentScanSources) {
+        const mdFiles = collectAgentMarkdownFiles(source.agentsDir);
+        for (const mdInfo of mdFiles) {
+            let mdText = '';
+            try {
+                mdText = fs.readFileSync(mdInfo.filePath, 'utf-8');
+            } catch (e) {
+                continue;
+            }
+            const parsed = parseAgentMarkdownMcpServers(mdText, mdInfo.fallbackAgentName);
+            for (const srvName of parsed.servers) {
+                const cleanSrv = String(srvName || '').trim();
+                if (!cleanSrv) continue;
+                // Precedence: NEVER downgrade a server already discovered as 'global'
+                if (serverMeta[cleanSrv]?.scope === 'global') continue;
+                discovered.add(cleanSrv);
+                if (!serverMeta[cleanSrv]) {
+                    serverMeta[cleanSrv] = {
+                        scope: 'subagent',
+                        agentName: parsed.agentName || mdInfo.fallbackAgentName || '',
+                        pluginName: source.pluginName || ''
+                    };
+                }
+            }
+        }
+    }
+
+    return {
+        servers: sortServerNamesAlphabetically(discovered),
+        serverMeta
+    };
+}
+
+function getCachedConfiguredMcpServersWithMeta(mcpConfigPath, globalConfigPath, pluginsDir, forceDiscovery = false) {
+    if (!(globalThis.__leviosaMcpDiscoveryCache instanceof Map)) {
+        globalThis.__leviosaMcpDiscoveryCache = new Map();
+    }
+    const cache = globalThis.__leviosaMcpDiscoveryCache;
+    const key = `${mcpConfigPath || ''}|${globalConfigPath || ''}|${pluginsDir || ''}`;
+    const now = Date.now();
+
+    if (!forceDiscovery) {
+        const cached = cache.get(key);
+        if (cached && (now - cached.ts) < MCP_DISCOVERY_CACHE_TTL_MS) {
+            return cached.value;
+        }
+    } else {
+        cache.delete(key);
+    }
+
+    const value = discoverConfiguredMcpServersWithMeta(mcpConfigPath, globalConfigPath, pluginsDir);
+    cache.set(key, { ts: now, value });
+    return value;
+}
+
+function discoverConfiguredMcpServers(mcpConfigPath, globalConfigPath, pluginsDir) {
+    return discoverConfiguredMcpServersWithMeta(mcpConfigPath, globalConfigPath, pluginsDir).servers;
+}
+
+function mergeKnownServersIntoMcpStore(mcpStore, serverNames, serverMetaMap = {}) {
+    if (!mcpStore || typeof mcpStore !== 'object') return false;
+    const prevKnown = Array.isArray(mcpStore.knownServers) ? mcpStore.knownServers : [];
+    const knownSet = new Set(prevKnown.map(s => String(s || '').trim()).filter(Boolean));
+    let changed = false;
+
+    for (const rawName of (Array.isArray(serverNames) ? serverNames : [])) {
+        const name = String(rawName || '').trim();
+        if (!name) continue;
+        if (!knownSet.has(name)) {
+            knownSet.add(name);
+            changed = true;
+        }
+        if (!mcpStore.serverPolicies[name] || typeof mcpStore.serverPolicies[name] !== 'object') {
+            const isSubagent = serverMetaMap?.[name]?.scope === 'subagent';
+            mcpStore.serverPolicies[name] = { defaultEnabled: !isSubagent };
+            changed = true;
+        }
+    }
+
+    const sorted = sortServerNamesAlphabetically(knownSet);
+    if (sorted.length !== prevKnown.length || sorted.some((v, idx) => v !== prevKnown[idx])) {
+        mcpStore.knownServers = sorted;
+        changed = true;
+    }
+    return changed;
+}
+
+function buildMcpPolicyResponse(mcpStore, serverMetaMap = {}) {
+    const serverPolicies = {};
+    for (const [k, v] of Object.entries(mcpStore?.serverPolicies || {})) {
+        serverPolicies[k] = {
+            defaultEnabled: v && typeof v === 'object' ? v.defaultEnabled !== false : true
+        };
+    }
+    const knownServers = [...(mcpStore?.knownServers || [])];
+    const serverMeta = {};
+    for (const srv of knownServers) {
+        const meta = serverMetaMap && typeof serverMetaMap === 'object' ? serverMetaMap[srv] : null;
+        if (meta && typeof meta === 'object' && meta.scope === 'subagent') {
+            serverMeta[srv] = {
+                scope: 'subagent',
+                agentName: String(meta.agentName || '').trim(),
+                pluginName: String(meta.pluginName || '').trim()
+            };
+        } else {
+            serverMeta[srv] = {
+                scope: 'global',
+                agentName: '',
+                pluginName: ''
+            };
+        }
+    }
+    return {
+        knownServers,
+        serverPolicies,
+        serverMeta
+    };
+}
+
+/**
+ * Orthogonal Rule Computation & Clobber-Proof Merging
+ */
+function formatManagedMcpRule(serverName) {
+    return `mcp(${String(serverName || '').trim()}/*)`;
+}
+
+function formatManagedMcpDenyRule(serverName) {
+    return formatManagedMcpRule(serverName);
+}
+
+function parseWholeServerMcpRule(ruleStr) {
+    const m = String(ruleStr || '').trim().match(/^mcp\(([^\/:*\s]+)[\/:]\*\)$/i);
+    return m ? m[1].trim() : null;
+}
+
+function getManagedServerSet(mcpStore) {
+    return new Set([
+        ...(Array.isArray(mcpStore?.knownServers) ? mcpStore.knownServers : []),
+        ...Object.keys(mcpStore?.serverPolicies || {})
+    ]);
+}
+
+function getManagedSubagentServerSet(mcpStore, serverMetaMap = {}) {
+    const subagentSet = new Set();
+    if (serverMetaMap && typeof serverMetaMap === 'object') {
+        for (const [srv, meta] of Object.entries(serverMetaMap)) {
+            const cleanSrv = String(srv || '').trim();
+            if (cleanSrv && meta && meta.scope === 'subagent') {
+                subagentSet.add(cleanSrv);
+            }
+        }
+    }
+    return subagentSet;
+}
+
+function computeEffectiveProjectMcpState(projectId, projectName, mcpStore, serverMetaMap = {}) {
+    const cleanId = String(projectId || '').trim();
+    const lowerName = String(projectName || '').toLowerCase().trim();
+    const projEntry = (cleanId && mcpStore?.projects?.[cleanId]) ||
+        (lowerName && mcpStore?.byName?.[lowerName]) ||
+        null;
+
+    // Iterate ONLY mcpStore.knownServers so inactive/pruned servers with remembered
+    // defaultEnabled=false policies in serverPolicies do not generate phantom entries or denies.
+    const allKnownServers = sortServerNamesAlphabetically(
+        Array.isArray(mcpStore?.knownServers) ? mcpStore.knownServers : []
+    );
+    const servers = {};
+    const disabledServers = [];
+    const enabledSubagentServers = [];
+    let enabledCount = 0;
+    let overrideCount = 0;
+
+    for (const srv of allKnownServers) {
+        const meta = serverMetaMap && typeof serverMetaMap === 'object' ? (serverMetaMap[srv] || null) : null;
+        const scope = meta?.scope === 'subagent' ? 'subagent' : 'global';
+        const fallbackDefault = scope === 'subagent' ? false : true;
+        const storedPolicy = mcpStore?.serverPolicies?.[srv];
+        const defaultEnabled = storedPolicy && typeof storedPolicy.defaultEnabled === 'boolean'
+            ? storedPolicy.defaultEnabled
+            : fallbackDefault;
+        const rawOverride = projEntry?.overrides?.[srv];
+        const hasOverride = typeof rawOverride === 'boolean';
+        const enabled = hasOverride ? rawOverride : defaultEnabled;
+
+        servers[srv] = {
+            enabled,
+            defaultEnabled,
+            hasOverride,
+            scope,
+            agentName: String(meta?.agentName || '').trim(),
+            pluginName: String(meta?.pluginName || '').trim()
+        };
+        if (enabled) {
+            enabledCount++;
+            if (scope === 'subagent') {
+                enabledSubagentServers.push(srv);
+            }
+        } else {
+            disabledServers.push(srv);
+        }
+        if (hasOverride) {
+            overrideCount++;
+        }
+    }
+
+    return {
+        servers,
+        disabledServers,
+        enabledSubagentServers,
+        enabledCount,
+        totalCount: allKnownServers.length,
+        overrideCount
+    };
+}
+
+function mergeManualAndManagedMcpGrants(
+    grantsObj,
+    disabledServers,
+    managedServerSet,
+    enabledSubagentServers = [],
+    managedSubagentServerSet = null
+) {
+    const baseAllow = Array.isArray(grantsObj?.allow) ? [...grantsObj.allow] : [];
+    const baseDeny = Array.isArray(grantsObj?.deny) ? [...grantsObj.deny] : [];
+    const baseAsk = Array.isArray(grantsObj?.ask) ? [...grantsObj.ask] : [];
+
+    const managedLower = new Set();
+    if (managedServerSet) {
+        for (const s of managedServerSet) {
+            managedLower.add(String(s).toLowerCase());
+        }
+    }
+
+    const managedSubagentLower = new Set();
+    if (managedSubagentServerSet) {
+        for (const s of managedSubagentServerSet) {
+            managedSubagentLower.add(String(s).toLowerCase());
+        }
+    }
+
+    const manualAllow = baseAllow.filter(rule => {
+        const parsedSrv = parseWholeServerMcpRule(rule);
+        if (!parsedSrv) return true;
+        if (!managedSubagentServerSet || managedSubagentServerSet.size === 0) return true;
+        return !(managedSubagentServerSet.has(parsedSrv) || managedSubagentLower.has(parsedSrv.toLowerCase()));
+    });
+
+    const manualDeny = baseDeny.filter(rule => {
+        const parsedSrv = parseWholeServerMcpRule(rule);
+        if (!parsedSrv) return true;
+        return !(managedServerSet?.has(parsedSrv) || managedLower.has(parsedSrv.toLowerCase()));
+    });
+
+    const manualGrants = {
+        allow: manualAllow,
+        deny: manualDeny,
+        ask: baseAsk
+    };
+
+    const effectiveAllowSet = new Set(manualAllow);
+    for (const srv of (Array.isArray(enabledSubagentServers) ? enabledSubagentServers : [])) {
+        const cleanSrv = String(srv || '').trim();
+        if (cleanSrv) {
+            effectiveAllowSet.add(formatManagedMcpRule(cleanSrv));
+        }
+    }
+
+    const effectiveDenySet = new Set(manualDeny);
+    for (const srv of (Array.isArray(disabledServers) ? disabledServers : [])) {
+        const cleanSrv = String(srv || '').trim();
+        if (cleanSrv) {
+            effectiveDenySet.add(formatManagedMcpRule(cleanSrv));
+        }
+    }
+
+    const effectiveGrants = {
+        allow: Array.from(effectiveAllowSet),
+        deny: Array.from(effectiveDenySet),
+        ask: [...baseAsk]
+    };
+
+    return { manualGrants, effectiveGrants };
+}
+
 function loadGlobalBaseline(globalConfigPath) {
     const cfg = readJsonSafe(globalConfigPath, {});
     const us = (cfg && cfg.userSettings) || {};
@@ -284,7 +1081,7 @@ function normalizeSettings(rawSettings, canonicalSettings, globalBaseline) {
     };
 }
 
-function hasConfiguredProjectPermissions(rawProject, permissionGrants) {
+function hasConfiguredProjectPermissions(rawProject, manualGrants) {
     const s = rawProject?.settings;
     const hasSettings = Boolean(
         s &&
@@ -297,23 +1094,33 @@ function hasConfiguredProjectPermissions(rawProject, permissionGrants) {
         )
     );
     const hasGrants = Boolean(
-        permissionGrants &&
+        manualGrants &&
         (
-            (Array.isArray(permissionGrants.allow) && permissionGrants.allow.length > 0) ||
-            (Array.isArray(permissionGrants.deny) && permissionGrants.deny.length > 0) ||
-            (Array.isArray(permissionGrants.ask) && permissionGrants.ask.length > 0)
+            (Array.isArray(manualGrants.allow) && manualGrants.allow.length > 0) ||
+            (Array.isArray(manualGrants.deny) && manualGrants.deny.length > 0) ||
+            (Array.isArray(manualGrants.ask) && manualGrants.ask.length > 0)
         )
     );
     return hasSettings || hasGrants;
 }
 
-function normalizeProjectRecord(rawProject, filePath, canonicalStore, globalBaseline) {
+function normalizeProjectRecord(rawProject, filePath, canonicalStore, globalBaseline, mcpStore, serverMetaMap = {}) {
     const id = rawProject.id || path.basename(filePath, '.json');
     const name = rawProject.name || (id === 'outside-of-project' ? 'Outside of Project' : id);
     const canonical = canonicalStore.projects[id] || canonicalStore.byName[name] || null;
     const workspaces = extractWorkspacePaths(rawProject);
     const workspaceBasenames = workspaces.map(w => path.basename(w)).filter(Boolean);
-    const permissionGrants = normalizeGrants(rawProject.permissionGrants, canonical?.permissionGrants);
+    const rawGrants = normalizeGrants(rawProject.permissionGrants, canonical?.permissionGrants);
+    const mcpState = computeEffectiveProjectMcpState(id, name, mcpStore, serverMetaMap);
+    const managedServerSet = getManagedServerSet(mcpStore);
+    const managedSubagentServerSet = getManagedSubagentServerSet(mcpStore, serverMetaMap);
+    const { manualGrants, effectiveGrants } = mergeManualAndManagedMcpGrants(
+        rawGrants,
+        mcpState.disabledServers,
+        managedServerSet,
+        mcpState.enabledSubagentServers,
+        managedSubagentServerSet
+    );
     const rejectedMergeDirs = normalizeRejectedMergeDirs(rawProject.taichiRejectedMergeDirs, canonical?.rejectedMergeDirs);
     const settings = normalizeSettings(rawProject.settings, canonical?.settings, globalBaseline);
 
@@ -323,7 +1130,9 @@ function normalizeProjectRecord(rawProject, filePath, canonicalStore, globalBase
     } else if (typeof rawProject.taichiProjectPermissionsEnabled === 'boolean') {
         enabled = rawProject.taichiProjectPermissionsEnabled;
     } else {
-        enabled = hasConfiguredProjectPermissions(rawProject, permissionGrants);
+        // Guard: evaluate manualGrants (NOT effectiveGrants) so managed MCP allow/deny rules
+        // NEVER falsely flip File/Exec permissions enabled state to true.
+        enabled = hasConfiguredProjectPermissions(rawProject, manualGrants);
     }
 
     return {
@@ -335,7 +1144,9 @@ function normalizeProjectRecord(rawProject, filePath, canonicalStore, globalBase
         enabled,
         taichiProjectPermissionsEnabled: enabled,
         settings,
-        permissionGrants,
+        permissionGrants: manualGrants,
+        effectivePermissionGrants: effectiveGrants,
+        mcpState,
         rejectedMergeDirs,
         isWorkspaceOnly: Boolean(rawProject.isWorkspaceOnly),
         archived: Boolean(rawProject.archived),
@@ -343,7 +1154,7 @@ function normalizeProjectRecord(rawProject, filePath, canonicalStore, globalBase
     };
 }
 
-function scanAllProjects(projectsDir, canonicalStore, globalBaseline) {
+function scanAllProjects(projectsDir, canonicalStore, globalBaseline, mcpStore, serverMetaMap = {}) {
     const results = [];
     if (fs.existsSync(projectsDir)) {
         const files = fs.readdirSync(projectsDir).filter(f => f.endsWith('.json'));
@@ -351,10 +1162,119 @@ function scanAllProjects(projectsDir, canonicalStore, globalBaseline) {
             const fullPath = path.join(projectsDir, file);
             const raw = readJsonSafe(fullPath, null);
             if (!raw || typeof raw !== 'object') continue;
-            results.push(normalizeProjectRecord(raw, fullPath, canonicalStore, globalBaseline));
+            results.push(normalizeProjectRecord(raw, fullPath, canonicalStore, globalBaseline, mcpStore, serverMetaMap));
         }
     }
     return results;
+}
+
+function writeEffectiveGrantsToRawProject(rawProject, effectiveGrants) {
+    const prevOuter = (rawProject.permissionGrants && typeof rawProject.permissionGrants === 'object')
+        ? rawProject.permissionGrants
+        : {};
+    const prevInner = (prevOuter.permissionGrants && typeof prevOuter.permissionGrants === 'object')
+        ? prevOuter.permissionGrants
+        : {};
+
+    const nextInner = {
+        ...prevInner,
+        allow: [...effectiveGrants.allow]
+    };
+    if (effectiveGrants.deny.length > 0) {
+        nextInner.deny = [...effectiveGrants.deny];
+    } else {
+        delete nextInner.deny;
+    }
+    if (effectiveGrants.ask.length > 0) {
+        nextInner.ask = [...effectiveGrants.ask];
+    } else {
+        delete nextInner.ask;
+    }
+
+    rawProject.permissionGrants = {
+        ...prevOuter,
+        permissionGrants: nextInner,
+        v2Migrated: true
+    };
+}
+
+/**
+ * Bug Fix Documentation:
+ * 1. Specific Problem Fixed:
+ *    Previously `reconcileAllProjectsMcpGrants` only compared `currentDiskDeny` against
+ *    `effectiveGrants.deny` before deciding whether to write disk JSON. With dual-track
+ *    subagent MCP auto-allow (`allow: ["mcp(<srv>/*)"]`), toggling or reconciling a subagent
+ *    MCP whose `allow` list changed (while `deny` happened to match or vice versa) could skip
+ *    writing the updated `allow` list to disk.
+ * 2. Resolution Logic:
+ *    Compare BOTH `currentDiskAllow` vs `effectiveGrants.allow` (`allowDiffers`) AND
+ *    `currentDiskDeny` vs `effectiveGrants.deny` (`denyDiffers`), writing atomically whenever
+ *    `allowDiffers || denyDiffers`, using `managedSubagentServerSet` derived from live `serverMetaMap`.
+ * 3. Caveats for Subsequent Development:
+ *    Always pass `serverMetaMap` from `discoverConfiguredMcpServersWithMeta` into reconciliation so
+ *    subagent-private MCP servers keep orthogonal `allow`/`deny` symmetry without touching manual rules.
+ */
+function reconcileAllProjectsMcpGrants(
+    projectsDir,
+    canonicalStorePath,
+    canonicalStore,
+    mcpStore,
+    globalBaseline,
+    serverMetaMap = {}
+) {
+    if (!projectsDir || !fs.existsSync(projectsDir)) return 0;
+
+    let updatedCount = 0;
+    const nowIso = new Date().toISOString();
+    const managedServerSet = getManagedServerSet(mcpStore);
+    const managedSubagentServerSet = getManagedSubagentServerSet(mcpStore, serverMetaMap);
+    const files = fs.readdirSync(projectsDir).filter(f => f.endsWith('.json') && f !== 'custom-project.json');
+
+    for (const file of files) {
+        const fullPath = path.join(projectsDir, file);
+        const rawProject = readJsonSafe(fullPath, null);
+        if (!rawProject || typeof rawProject !== 'object') continue;
+
+        const id = rawProject.id || path.basename(file, '.json');
+        const name = rawProject.name || (id === 'outside-of-project' ? 'Outside of Project' : id);
+        const canonical = canonicalStore?.projects?.[id] || canonicalStore?.byName?.[name] || null;
+
+        const rawGrants = normalizeGrants(rawProject.permissionGrants, canonical?.permissionGrants);
+        const mcpState = computeEffectiveProjectMcpState(id, name, mcpStore, serverMetaMap);
+        const { effectiveGrants } = mergeManualAndManagedMcpGrants(
+            rawGrants,
+            mcpState.disabledServers,
+            managedServerSet,
+            mcpState.enabledSubagentServers,
+            managedSubagentServerSet
+        );
+
+        const diskInner = rawProject.permissionGrants?.permissionGrants;
+        const currentDiskAllow = Array.isArray(diskInner?.allow)
+            ? Array.from(new Set(diskInner.allow.map(s => String(s).trim()).filter(Boolean)))
+            : [];
+        const nextAllow = effectiveGrants.allow;
+        const allowDiffers =
+            currentDiskAllow.length !== nextAllow.length ||
+            currentDiskAllow.some((val, idx) => val !== nextAllow[idx]);
+
+        const currentDiskDeny = Array.isArray(diskInner?.deny)
+            ? Array.from(new Set(diskInner.deny.map(s => String(s).trim()).filter(Boolean)))
+            : [];
+        const nextDeny = effectiveGrants.deny;
+        const denyDiffers =
+            currentDiskDeny.length !== nextDeny.length ||
+            currentDiskDeny.some((val, idx) => val !== nextDeny[idx]);
+
+        if (allowDiffers || denyDiffers) {
+            writeEffectiveGrantsToRawProject(rawProject, effectiveGrants);
+            rawProject.updatedAt = nowIso;
+            writeJsonAtomic(fullPath, rawProject);
+            updatedCount++;
+        }
+    }
+
+    return updatedCount;
 }
 
 function matchProject(projects, projectId, projectName) {
@@ -412,10 +1332,16 @@ function parseInputPayload(query = {}, body = {}) {
             body.settings ||
             body.permissionGrants ||
             body.projectId ||
+            body.projectName !== undefined ||
             body.enabled !== undefined ||
             body.rejectedMergeDirs !== undefined ||
             body.globalRejectedMergeDirs !== undefined ||
-            body.scope !== undefined
+            body.scope !== undefined ||
+            body.servers !== undefined ||
+            body.serverName !== undefined ||
+            body.defaultEnabled !== undefined ||
+            body.projectEnabled !== undefined ||
+            body.clearOverride !== undefined
         )
     ) {
         return body;
@@ -456,16 +1382,77 @@ function cleanupBogusCustomProject(projectsDir, canonicalStorePath, canonicalSto
 }
 
 module.exports = async function(query = {}, body = {}) {
-    const { PROJECTS_DIR, GLOBAL_CONFIG_PATH, CANONICAL_STORE_PATH } = resolveStorePaths();
+    const {
+        PROJECTS_DIR,
+        GLOBAL_CONFIG_PATH,
+        CANONICAL_STORE_PATH,
+        MCP_STORE_PATH,
+        MCP_CONFIG_PATH,
+        PLUGINS_DIR
+    } = resolveStorePaths();
     const action = safeDecode(query.action || body?.action || 'list') || 'list';
+    const isMutatingAction = action !== 'list' && action !== 'get';
+    const forceDiscovery =
+        query.forceDiscovery === '1' ||
+        query.forceDiscovery === 'true' ||
+        query.forceDiscovery === true ||
+        isMutatingAction;
+
     const canonicalStore = loadCanonicalStore(CANONICAL_STORE_PATH);
     cleanupBogusCustomProject(PROJECTS_DIR, CANONICAL_STORE_PATH, canonicalStore);
     const globalBaseline = loadGlobalBaseline(GLOBAL_CONFIG_PATH);
 
+    const mcpStore = loadMcpStore(MCP_STORE_PATH);
+    const { servers: discoveredServers, serverMeta: serverMetaMap } =
+        getCachedConfiguredMcpServersWithMeta(MCP_CONFIG_PATH, GLOBAL_CONFIG_PATH, PLUGINS_DIR, forceDiscovery);
+
+    let mcpStoreChanged = false;
+    if (mergeKnownServersIntoMcpStore(mcpStore, discoveredServers, serverMetaMap)) {
+        saveMcpStore(MCP_STORE_PATH, mcpStore);
+        mcpStoreChanged = true;
+    }
+
+    if (isMutatingAction) {
+        globalThis.__leviosaPermReconcileState = null;
+    }
+
     try {
         if (action === 'list' || action === 'get') {
             const payload = parseInputPayload(query, body);
-            const projects = scanAllProjects(PROJECTS_DIR, canonicalStore, globalBaseline);
+            const reconcileKey = JSON.stringify({
+                projectsDir: PROJECTS_DIR,
+                mcpStorePath: MCP_STORE_PATH,
+                canonicalStorePath: CANONICAL_STORE_PATH,
+                canonicalProjects: canonicalStore.projects || {},
+                canonicalByName: canonicalStore.byName || {},
+                knownServers: mcpStore.knownServers || [],
+                serverPolicies: mcpStore.serverPolicies || {},
+                projects: mcpStore.projects || {},
+                byName: mcpStore.byName || {}
+            });
+            const prevReconcile = globalThis.__leviosaPermReconcileState;
+            const skipReconcile =
+                !mcpStoreChanged &&
+                prevReconcile &&
+                prevReconcile.key === reconcileKey &&
+                (Date.now() - prevReconcile.ts) < PERM_RECONCILE_CACHE_TTL_MS;
+
+            if (!skipReconcile) {
+                reconcileAllProjectsMcpGrants(
+                    PROJECTS_DIR,
+                    CANONICAL_STORE_PATH,
+                    canonicalStore,
+                    mcpStore,
+                    globalBaseline,
+                    serverMetaMap
+                );
+                globalThis.__leviosaPermReconcileState = {
+                    ts: Date.now(),
+                    key: reconcileKey
+                };
+            }
+
+            const projects = scanAllProjects(PROJECTS_DIR, canonicalStore, globalBaseline, mcpStore, serverMetaMap);
             const reqId = (payload.projectId || safeDecode(query.projectId || query.id || '')).trim();
             const reqName = (payload.projectName || safeDecode(query.projectName || query.project || query.name || '')).trim();
 
@@ -478,7 +1465,8 @@ module.exports = async function(query = {}, body = {}) {
                 projects,
                 globalBaseline,
                 globalRejectedMergeDirs: canonicalStore.globalRejectedMergeDirs,
-                canonicalStorePath: CANONICAL_STORE_PATH
+                canonicalStorePath: CANONICAL_STORE_PATH,
+                mcpPolicy: buildMcpPolicyResponse(mcpStore, serverMetaMap)
             };
         }
 
@@ -504,7 +1492,8 @@ module.exports = async function(query = {}, body = {}) {
             return {
                 success: true,
                 action: 'save_global_rejected',
-                globalRejectedMergeDirs: canonicalStore.globalRejectedMergeDirs
+                globalRejectedMergeDirs: canonicalStore.globalRejectedMergeDirs,
+                mcpPolicy: buildMcpPolicyResponse(mcpStore, serverMetaMap)
             };
         }
 
@@ -512,34 +1501,43 @@ module.exports = async function(query = {}, body = {}) {
             let enabledCount = 0;
             const updatedProjects = [];
             const nowIso = new Date().toISOString();
+            const managedServerSet = getManagedServerSet(mcpStore);
+            const managedSubagentServerSet = getManagedSubagentServerSet(mcpStore, serverMetaMap);
 
             if (fs.existsSync(PROJECTS_DIR)) {
-                const files = fs.readdirSync(PROJECTS_DIR).filter(f => f.endsWith('.json'));
+                const files = fs.readdirSync(PROJECTS_DIR).filter(f => f.endsWith('.json') && f !== 'custom-project.json');
                 for (const file of files) {
                     const fullPath = path.join(PROJECTS_DIR, file);
                     const rawProject = readJsonSafe(fullPath, null);
                     if (!rawProject || typeof rawProject !== 'object') continue;
 
-                    const grants = rawProject.permissionGrants?.permissionGrants || rawProject.permissionGrants || {};
-                    const hasGrants = (Array.isArray(grants.allow) && grants.allow.length > 0) ||
-                                      (Array.isArray(grants.deny) && grants.deny.length > 0) ||
-                                      (Array.isArray(grants.ask) && grants.ask.length > 0);
-                    const s = rawProject.settings;
-                    const hasSettings = s && typeof s === 'object' && (
-                        (s.autoExecutionPolicy && s.autoExecutionPolicy !== 'CASCADE_COMMANDS_AUTO_EXECUTION_UNSPECIFIED') ||
-                        (s.fileAccessPolicy && s.fileAccessPolicy !== 'AGENT_SETTING_POLICY_UNSPECIFIED') ||
-                        (s.internetPolicy && s.internetPolicy !== 'AGENT_SETTING_POLICY_UNSPECIFIED') ||
-                        s.sandboxMode !== undefined
+                    const id = rawProject.id || path.basename(file, '.json');
+                    const name = rawProject.name || (id === 'outside-of-project' ? 'Outside of Project' : id);
+                    const canonical = canonicalStore.projects[id] || canonicalStore.byName[name] || null;
+                    const rawGrants = normalizeGrants(rawProject.permissionGrants, canonical?.permissionGrants);
+                    const mcpState = computeEffectiveProjectMcpState(id, name, mcpStore, serverMetaMap);
+                    const { manualGrants, effectiveGrants } = mergeManualAndManagedMcpGrants(
+                        rawGrants,
+                        mcpState.disabledServers,
+                        managedServerSet,
+                        mcpState.enabledSubagentServers,
+                        managedSubagentServerSet
                     );
 
-                    if (hasGrants || hasSettings) {
-                        const id = rawProject.id || path.basename(file, '.json');
-                        const name = rawProject.name || id;
-                        const norm = normalizeProjectRecord(rawProject, fullPath, canonicalStore, globalBaseline);
+                    if (hasConfiguredProjectPermissions(rawProject, manualGrants)) {
+                        const norm = normalizeProjectRecord(
+                            rawProject,
+                            fullPath,
+                            canonicalStore,
+                            globalBaseline,
+                            mcpStore,
+                            serverMetaMap
+                        );
                         norm.enabled = true;
 
                         rawProject.taichiProjectPermissionsEnabled = true;
                         rawProject.taichiRejectedMergeDirs = norm.rejectedMergeDirs;
+                        writeEffectiveGrantsToRawProject(rawProject, effectiveGrants);
                         rawProject.updatedAt = nowIso;
                         writeJsonAtomic(fullPath, rawProject);
 
@@ -548,7 +1546,7 @@ module.exports = async function(query = {}, body = {}) {
                             name,
                             enabled: true,
                             settings: norm.settings,
-                            permissionGrants: norm.permissionGrants,
+                            permissionGrants: manualGrants,
                             rejectedMergeDirs: norm.rejectedMergeDirs,
                             updatedAt: nowIso
                         };
@@ -567,17 +1565,18 @@ module.exports = async function(query = {}, body = {}) {
                 action,
                 enabledCount,
                 projects: updatedProjects,
-                timestamp: nowIso
+                timestamp: nowIso,
+                mcpPolicy: buildMcpPolicyResponse(mcpStore, serverMetaMap)
             };
         }
 
         if (action === 'save') {
             const payload = parseInputPayload(query, body);
-            const projects = scanAllProjects(PROJECTS_DIR, canonicalStore, globalBaseline);
+            const projects = scanAllProjects(PROJECTS_DIR, canonicalStore, globalBaseline, mcpStore, serverMetaMap);
             const reqId = (payload.projectId || safeDecode(query.projectId || '')).trim();
             const reqName = (payload.projectName || safeDecode(query.projectName || query.project || '')).trim();
 
-            let matched = matchProject(projects, reqId, reqName);
+            const matched = matchProject(projects, reqId, reqName);
             let targetFilePath = matched ? matched.filePath : null;
             let rawProject = targetFilePath ? readJsonSafe(targetFilePath, null) : null;
 
@@ -600,7 +1599,14 @@ module.exports = async function(query = {}, body = {}) {
                 };
             }
 
-            const prevNormalized = normalizeProjectRecord(rawProject, targetFilePath, canonicalStore, globalBaseline);
+            const prevNormalized = normalizeProjectRecord(
+                rawProject,
+                targetFilePath,
+                canonicalStore,
+                globalBaseline,
+                mcpStore,
+                serverMetaMap
+            );
             const nextEnabled = payload.enabled !== undefined ? Boolean(payload.enabled) : prevNormalized.enabled;
 
             const incomingSettings = payload.settings || {};
@@ -614,7 +1620,7 @@ module.exports = async function(query = {}, body = {}) {
             };
 
             const incomingGrants = payload.permissionGrants || prevNormalized.permissionGrants || {};
-            const nextGrants = {
+            const normalizedIncomingGrants = {
                 allow: Array.isArray(incomingGrants.allow)
                     ? Array.from(new Set(incomingGrants.allow.map(s => String(s).trim()).filter(Boolean)))
                     : prevNormalized.permissionGrants.allow,
@@ -626,45 +1632,48 @@ module.exports = async function(query = {}, body = {}) {
                     : prevNormalized.permissionGrants.ask
             };
 
+            // Preserve managed MCP isolation & subagent auto-allow rules orthogonally while keeping manualGrants clean
+            const mcpState = computeEffectiveProjectMcpState(
+                rawProject.id || prevNormalized.id,
+                rawProject.name || prevNormalized.name,
+                mcpStore,
+                serverMetaMap
+            );
+            const managedServerSet = getManagedServerSet(mcpStore);
+            const managedSubagentServerSet = getManagedSubagentServerSet(mcpStore, serverMetaMap);
+            const { manualGrants, effectiveGrants } = mergeManualAndManagedMcpGrants(
+                normalizedIncomingGrants,
+                mcpState.disabledServers,
+                managedServerSet,
+                mcpState.enabledSubagentServers,
+                managedSubagentServerSet
+            );
+
             const nextRejectedMergeDirs = Array.isArray(payload.rejectedMergeDirs)
                 ? normalizeRejectedMergeDirs(payload.rejectedMergeDirs, [])
                 : prevNormalized.rejectedMergeDirs;
 
             const nowIso = new Date().toISOString();
 
-            // Preserve all existing fields on rawProject
+            // Preserve all existing fields on rawProject; write effectiveGrants to disk
             rawProject.taichiProjectPermissionsEnabled = nextEnabled;
             rawProject.taichiRejectedMergeDirs = nextRejectedMergeDirs;
             rawProject.settings = {
                 ...(rawProject.settings || {}),
                 ...nextSettings
             };
-            rawProject.permissionGrants = {
-                ...(rawProject.permissionGrants || {}),
-                permissionGrants: {
-                    ...(rawProject.permissionGrants?.permissionGrants || {}),
-                    allow: nextGrants.allow,
-                    ...(nextGrants.deny.length > 0 ? { deny: nextGrants.deny } : {}),
-                    ...(nextGrants.ask.length > 0 ? { ask: nextGrants.ask } : {})
-                },
-                v2Migrated: true
-            };
-            if (nextGrants.deny.length === 0 && rawProject.permissionGrants.permissionGrants) {
-                delete rawProject.permissionGrants.permissionGrants.deny;
-            }
-            if (nextGrants.ask.length === 0 && rawProject.permissionGrants.permissionGrants) {
-                delete rawProject.permissionGrants.permissionGrants.ask;
-            }
+            writeEffectiveGrantsToRawProject(rawProject, effectiveGrants);
             rawProject.updatedAt = nowIso;
 
             writeJsonAtomic(targetFilePath, rawProject);
 
+            // Store clean manualGrants (free of managed whole-server MCP allow/deny rules) in canonicalStore
             const canonicalEntry = {
                 id: rawProject.id,
                 name: rawProject.name,
                 enabled: nextEnabled,
                 settings: nextSettings,
-                permissionGrants: nextGrants,
+                permissionGrants: manualGrants,
                 rejectedMergeDirs: nextRejectedMergeDirs,
                 updatedAt: nowIso
             };
@@ -674,8 +1683,15 @@ module.exports = async function(query = {}, body = {}) {
             }
             saveCanonicalStore(CANONICAL_STORE_PATH, canonicalStore);
 
-            const updatedProject = normalizeProjectRecord(rawProject, targetFilePath, canonicalStore, globalBaseline);
-            const allProjects = scanAllProjects(PROJECTS_DIR, canonicalStore, globalBaseline);
+            const updatedProject = normalizeProjectRecord(
+                rawProject,
+                targetFilePath,
+                canonicalStore,
+                globalBaseline,
+                mcpStore,
+                serverMetaMap
+            );
+            const allProjects = scanAllProjects(PROJECTS_DIR, canonicalStore, globalBaseline, mcpStore, serverMetaMap);
 
             return {
                 success: true,
@@ -683,7 +1699,171 @@ module.exports = async function(query = {}, body = {}) {
                 project: updatedProject,
                 projects: allProjects,
                 globalBaseline,
-                globalRejectedMergeDirs: canonicalStore.globalRejectedMergeDirs
+                globalRejectedMergeDirs: canonicalStore.globalRejectedMergeDirs,
+                mcpPolicy: buildMcpPolicyResponse(mcpStore, serverMetaMap)
+            };
+        }
+
+        /**
+         * Bug Fix Documentation:
+         * 1. Specific Problem Fixed:
+         *    Previously `sync_mcp_servers` only performed additive merging (`mergeKnownServersIntoMcpStore`),
+         *    leaving stale/phantom entries (such as unprefixed "gemini-api-docs" or uninstalled plugins)
+         *    permanently in `project_mcp.json`'s `knownServers` and UI list.
+         * 2. Resolution Logic:
+         *    When `incomingServers` from live `GetMcpServerStates` is non-empty, compute
+         *    `authoritativeKnown` from `[...discoveredServers, ...cleanIncoming]`, replace `knownServers`,
+         *    and prune stale default-ON (`defaultEnabled === true`) entries from `serverPolicies` while
+         *    preserving customized `defaultEnabled === false` entries in case the plugin returns later.
+         *    Because `discoveredServers` now includes subagent-private MCPs discovered from agent
+         *    markdown frontmatter, active subagent MCPs remain preserved even though `GetMcpServerStates`
+         *    only reports global servers, and newly initialized subagent entries default to `defaultEnabled: false`.
+         * 3. Caveats for Subsequent Development:
+         *    Do not wipe `knownServers` when `incomingServers` is empty (e.g. during early startup before
+         *    LanguageServer finishes booting). Always reconcile projects afterwards so stale disk rules clear.
+         */
+        if (action === 'sync_mcp_servers') {
+            const payload = parseInputPayload(query, body);
+            const rawIncoming = Array.isArray(payload.servers) ? payload.servers : [];
+            const cleanIncoming = rawIncoming.map(s => String(s || '').trim()).filter(Boolean);
+
+            if (cleanIncoming.length > 0) {
+                const prevKnown = Array.isArray(mcpStore.knownServers) ? mcpStore.knownServers : [];
+                const authoritativeKnown = sortServerNamesAlphabetically([...discoveredServers, ...cleanIncoming]);
+                const knownChanged =
+                    authoritativeKnown.length !== prevKnown.length ||
+                    authoritativeKnown.some((v, idx) => v !== prevKnown[idx]);
+
+                mcpStore.knownServers = authoritativeKnown;
+                const authoritativeSet = new Set(authoritativeKnown);
+                let policiesChanged = false;
+
+                for (const srv of authoritativeKnown) {
+                    if (!mcpStore.serverPolicies[srv] || typeof mcpStore.serverPolicies[srv] !== 'object') {
+                        const isSubagent = serverMetaMap?.[srv]?.scope === 'subagent';
+                        mcpStore.serverPolicies[srv] = { defaultEnabled: !isSubagent };
+                        policiesChanged = true;
+                    }
+                }
+
+                for (const [srv, pol] of Object.entries(mcpStore.serverPolicies)) {
+                    if (!authoritativeSet.has(srv) && (!pol || pol.defaultEnabled !== false)) {
+                        delete mcpStore.serverPolicies[srv];
+                        policiesChanged = true;
+                    }
+                }
+
+                if (knownChanged || policiesChanged) {
+                    saveMcpStore(MCP_STORE_PATH, mcpStore);
+                }
+            }
+
+            reconcileAllProjectsMcpGrants(
+                PROJECTS_DIR,
+                CANONICAL_STORE_PATH,
+                canonicalStore,
+                mcpStore,
+                globalBaseline,
+                serverMetaMap
+            );
+            const projects = scanAllProjects(PROJECTS_DIR, canonicalStore, globalBaseline, mcpStore, serverMetaMap);
+
+            return {
+                success: true,
+                action: 'sync_mcp_servers',
+                mcpPolicy: buildMcpPolicyResponse(mcpStore, serverMetaMap),
+                projects
+            };
+        }
+
+        if (action === 'save_mcp_policy') {
+            const payload = parseInputPayload(query, body);
+            const serverName = String(payload.serverName || safeDecode(query.serverName || '')).trim();
+            if (!serverName) {
+                return {
+                    success: false,
+                    action: 'save_mcp_policy',
+                    error: 'Missing serverName'
+                };
+            }
+
+            mergeKnownServersIntoMcpStore(mcpStore, [serverName], serverMetaMap);
+
+            if (typeof payload.defaultEnabled === 'boolean') {
+                mcpStore.serverPolicies[serverName] = { defaultEnabled: payload.defaultEnabled };
+            }
+
+            const reqId = String(payload.projectId || safeDecode(query.projectId || '')).trim();
+            const reqName = String(payload.projectName || safeDecode(query.projectName || query.project || '')).trim();
+
+            if (reqId || reqName) {
+                const existingProjects = scanAllProjects(
+                    PROJECTS_DIR,
+                    canonicalStore,
+                    globalBaseline,
+                    mcpStore,
+                    serverMetaMap
+                );
+                const matched = matchProject(existingProjects, reqId, reqName);
+                const effectiveId = matched ? matched.id : reqId;
+                const effectiveName = matched ? matched.name : reqName;
+                const lowerName = effectiveName ? effectiveName.toLowerCase().trim() : '';
+
+                const existingById = (effectiveId && mcpStore.projects[effectiveId]?.overrides) || null;
+                const existingByName = (lowerName && mcpStore.byName[lowerName]?.overrides) || null;
+                const baseOverrides = {
+                    ...(existingByName || {}),
+                    ...(existingById || {})
+                };
+
+                let overrideMutated = false;
+                if (payload.clearOverride === true) {
+                    if (Object.prototype.hasOwnProperty.call(baseOverrides, serverName)) {
+                        delete baseOverrides[serverName];
+                    }
+                    overrideMutated = true;
+                } else if (typeof payload.projectEnabled === 'boolean') {
+                    baseOverrides[serverName] = payload.projectEnabled;
+                    overrideMutated = true;
+                }
+
+                if (overrideMutated) {
+                    const hasRemaining = Object.keys(baseOverrides).length > 0;
+                    if (effectiveId && effectiveId !== 'custom-project') {
+                        if (hasRemaining) {
+                            mcpStore.projects[effectiveId] = { overrides: { ...baseOverrides } };
+                        } else {
+                            delete mcpStore.projects[effectiveId];
+                        }
+                    }
+                    if (lowerName && lowerName !== 'custom-project') {
+                        if (hasRemaining) {
+                            mcpStore.byName[lowerName] = { overrides: { ...baseOverrides } };
+                        } else {
+                            delete mcpStore.byName[lowerName];
+                        }
+                    }
+                }
+            }
+
+            saveMcpStore(MCP_STORE_PATH, mcpStore);
+            reconcileAllProjectsMcpGrants(
+                PROJECTS_DIR,
+                CANONICAL_STORE_PATH,
+                canonicalStore,
+                mcpStore,
+                globalBaseline,
+                serverMetaMap
+            );
+            const allProjects = scanAllProjects(PROJECTS_DIR, canonicalStore, globalBaseline, mcpStore, serverMetaMap);
+            const matchedUpdatedProject = (reqId || reqName) ? matchProject(allProjects, reqId, reqName) : null;
+
+            return {
+                success: true,
+                action: 'save_mcp_policy',
+                project: matchedUpdatedProject,
+                projects: allProjects,
+                mcpPolicy: buildMcpPolicyResponse(mcpStore, serverMetaMap)
             };
         }
 
@@ -702,3 +1882,12 @@ module.exports = async function(query = {}, body = {}) {
 module.exports.normalizeRejectedMergeDirs = normalizeRejectedMergeDirs;
 module.exports.normalizeGlobalRejectedMergeDirs = normalizeGlobalRejectedMergeDirs;
 module.exports.normalizeSingleRejectedDir = normalizeSingleRejectedDir;
+module.exports.parseAgentMarkdownMcpServers = parseAgentMarkdownMcpServers;
+module.exports.discoverConfiguredMcpServers = discoverConfiguredMcpServers;
+module.exports.discoverConfiguredMcpServersWithMeta = discoverConfiguredMcpServersWithMeta;
+module.exports.formatManagedMcpRule = formatManagedMcpRule;
+module.exports.formatManagedMcpDenyRule = formatManagedMcpDenyRule;
+module.exports.parseWholeServerMcpRule = parseWholeServerMcpRule;
+module.exports.getManagedSubagentServerSet = getManagedSubagentServerSet;
+module.exports.computeEffectiveProjectMcpState = computeEffectiveProjectMcpState;
+module.exports.mergeManualAndManagedMcpGrants = mergeManualAndManagedMcpGrants;

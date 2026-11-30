@@ -1,7 +1,21 @@
+'use strict';
+
 const { execSync, execFileSync, execFile } = require('child_process');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+const util = require('util');
+
+const execFileAsync = util.promisify(execFile);
+const PROJECT_MAP_CACHE_TTL_MS = 60 * 1000;
+
+function runSqliteAsync(dbPath, sql) {
+    return execFileAsync('sqlite3', [dbPath, sql], {
+        encoding: 'utf-8',
+        timeout: 5000,
+        maxBuffer: 10 * 1024 * 1024
+    });
+}
 
 function isValidUuid(id) {
     return typeof id === 'string' && /^[a-f0-9][a-f0-9\-]{3,63}$/i.test(id) && id.includes('-');
@@ -18,7 +32,7 @@ function formatRelativeTime(dateStr) {
         if (isNaN(utcDate.getTime())) return '';
         const diffMs = Date.now() - utcDate.getTime();
         const diffSec = Math.floor(diffMs / 1000);
-        
+
         if (diffSec < 60) return 'now';
         const diffMin = Math.floor(diffSec / 60);
         if (diffMin < 60) return `${diffMin}m`;
@@ -108,7 +122,7 @@ function runArchiveJsonAsync(scriptPath, args) {
     });
 }
 
-module.exports = async function(query) {
+module.exports = async function(query = {}) {
     const action = query.action || 'list';
     const filter = query.filter || 'all'; // 'all', 'active', 'archived'
     const search = (query.search || '').trim();
@@ -200,6 +214,47 @@ module.exports = async function(query) {
         return { success: false, error: 'Database conversation_summaries.db not found' };
     }
 
+    if (action === 'project_map') {
+        const bypassCache = query.nocache === '1' || query.nocache === 'true' || query.nocache === true;
+        const cached = globalThis.__leviosaConvoProjectMapCache;
+        if (
+            !bypassCache &&
+            cached &&
+            cached.dbPath === dbPath &&
+            Array.isArray(cached.items) &&
+            (Date.now() - cached.ts) < PROJECT_MAP_CACHE_TTL_MS
+        ) {
+            return { success: true, items: cached.items };
+        }
+
+        try {
+            const sql = "SELECT conversation_id, REPLACE(REPLACE(COALESCE(title,''), char(10), ' '), '|', ' '), COALESCE(workspace_uris,'') FROM conversation_summaries ORDER BY last_modified_time DESC;";
+            const { stdout } = await runSqliteAsync(dbPath, sql);
+            const raw = (stdout || '').trim();
+            const items = [];
+            if (raw) {
+                for (const line of raw.split(/\r?\n/)) {
+                    if (!line.trim()) continue;
+                    const parts = line.split('|');
+                    const id = (parts[0] || '').trim();
+                    if (!id) continue;
+                    const title = (parts[1] || '').trim();
+                    const uris = parts.slice(2).join('|');
+                    const project = extractProjectName(uris);
+                    items.push({ id, title, project });
+                }
+            }
+            globalThis.__leviosaConvoProjectMapCache = {
+                dbPath,
+                ts: Date.now(),
+                items
+            };
+            return { success: true, items };
+        } catch (err) {
+            return { success: false, error: err.message };
+        }
+    }
+
     /*
      * [Bug Fix Document - Task 073]
      * 1. Problem: Previously, `action === 'list'` returned early (`{ total: 0, groups: [], items: [] }`)
@@ -263,58 +318,64 @@ module.exports = async function(query) {
 
             sql += ' ORDER BY cs.last_modified_time DESC;';
 
-            // Query SQLite safely via execFileSync (no shell interpolation)
-            const output = execFileSync('sqlite3', [dbPath, sql], {
-                encoding: 'utf-8',
-                stdio: ['ignore', 'pipe', 'ignore'],
-                maxBuffer: 10 * 1024 * 1024
-            }).trim();
+            const subagentSql = `
+                SELECT cs.workspace_uris, COUNT(*) as cnt
+                FROM conversation_summaries cs
+                WHERE (cs.source = 'CORTEX_TRAJECTORY_SOURCE_CLI' OR cs.nesting_depth > 0 OR (cs.parent_conversation_id IS NOT NULL AND parent_conversation_id != ''))
+                GROUP BY cs.workspace_uris;
+            `;
 
-            // Query complete set of UUIDs present in conversation_summaries to distinguish cold-purged items
-            const allDbUuidSet = new Set();
-            try {
-                const allIdsRaw = execFileSync('sqlite3', [dbPath, 'SELECT conversation_id FROM conversation_summaries;'], {
-                    encoding: 'utf-8',
-                    stdio: ['ignore', 'pipe', 'ignore'],
-                    maxBuffer: 10 * 1024 * 1024
-                }).trim();
-                if (allIdsRaw) {
-                    for (const rawId of allIdsRaw.split(/\r?\n/)) {
-                        const cleanId = rawId.trim();
-                        if (cleanId) allDbUuidSet.add(cleanId.toLowerCase());
-                    }
-                }
-            } catch (e) {}
-
-            // Scan local conversation trajectory data across IDE & CLI directories
-            const localConvSet = new Set();
-            let convDirScanned = false;
             const convDirsToScan = [
                 path.join(workspaceRoot, 'conversations'),
                 process.env.AGY_CLI_CONVERSATIONS_DIR || path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations')
             ];
-            for (const cDir of convDirsToScan) {
-                if (!fs.existsSync(cDir)) continue;
-                try {
-                    for (const fname of fs.readdirSync(cDir)) {
-                        if (fname.endsWith('.db') || fname.endsWith('.pb')) {
-                            const stem = fname.slice(0, -3).toLowerCase();
-                            if (isValidUuid(stem)) localConvSet.add(stem);
-                        }
+
+            // Run SQLite queries + IDE/CLI directory scans + archive_index.json read concurrently
+            const [output, allIdsRaw, subagentOutput, convScanResults, archiveIndex] = await Promise.all([
+                runSqliteAsync(dbPath, sql).then(r => (r.stdout || '').trim()),
+                runSqliteAsync(dbPath, 'SELECT conversation_id FROM conversation_summaries;')
+                    .then(r => (r.stdout || '').trim())
+                    .catch(() => ''),
+                runSqliteAsync(dbPath, subagentSql)
+                    .then(r => (r.stdout || '').trim())
+                    .catch(() => ''),
+                Promise.all(convDirsToScan.map(async (cDir) => {
+                    try {
+                        const fnames = await fs.promises.readdir(cDir);
+                        return { ok: true, fnames };
+                    } catch (e) {
+                        return { ok: false, fnames: [] };
                     }
-                    convDirScanned = true;
-                } catch (e) {}
+                })),
+                fs.promises.readFile(archivesIndexPath, 'utf-8')
+                    .then(raw => {
+                        const parsed = JSON.parse(raw);
+                        return (parsed && typeof parsed === 'object') ? parsed : null;
+                    })
+                    .catch(() => null)
+            ]);
+
+            // Complete set of UUIDs present in conversation_summaries to distinguish cold-purged items
+            const allDbUuidSet = new Set();
+            if (allIdsRaw) {
+                for (const rawId of allIdsRaw.split(/\r?\n/)) {
+                    const cleanId = rawId.trim();
+                    if (cleanId) allDbUuidSet.add(cleanId.toLowerCase());
+                }
             }
 
-            // Pre-load archive_index.json so missing-DB rows backed by deep archives can surface cleanly for cold restore
-            let archiveIndex = null;
-            if (fs.existsSync(archivesIndexPath)) {
-                try {
-                    const parsedIdx = JSON.parse(fs.readFileSync(archivesIndexPath, 'utf-8'));
-                    if (parsedIdx && typeof parsedIdx === 'object') {
-                        archiveIndex = parsedIdx;
+            // Collect local conversation trajectory UUIDs across IDE & CLI directories (never touching .db mtime)
+            const localConvSet = new Set();
+            let convDirScanned = false;
+            for (const dirRes of convScanResults) {
+                if (!dirRes.ok) continue;
+                convDirScanned = true;
+                for (const fname of dirRes.fnames) {
+                    if (fname.endsWith('.db') || fname.endsWith('.pb')) {
+                        const stem = fname.slice(0, -3).toLowerCase();
+                        if (isValidUuid(stem)) localConvSet.add(stem);
                     }
-                } catch (e) {}
+                }
             }
 
             const projectMap = new Map();
@@ -457,29 +518,16 @@ module.exports = async function(query) {
             // 统计各项目的 Subagent / CLI 自动化任务会话数量
             let totalSubagentsCount = 0;
             const subagentCountsByProject = new Map();
-            try {
-                const subagentSql = `
-                    SELECT cs.workspace_uris, COUNT(*) as cnt
-                    FROM conversation_summaries cs
-                    WHERE (cs.source = 'CORTEX_TRAJECTORY_SOURCE_CLI' OR cs.nesting_depth > 0 OR (cs.parent_conversation_id IS NOT NULL AND parent_conversation_id != ''))
-                    GROUP BY cs.workspace_uris;
-                `;
-                const subagentOutput = execFileSync('sqlite3', [dbPath, subagentSql], {
-                    encoding: 'utf-8',
-                    stdio: ['ignore', 'pipe', 'ignore']
-                }).trim();
-
-                if (subagentOutput) {
-                    for (const row of subagentOutput.split(/\r?\n/)) {
-                        if (!row.trim()) continue;
-                        const [uris, cntStr] = row.split('|');
-                        const pName = extractProjectName(uris);
-                        const cnt = parseInt(cntStr, 10) || 0;
-                        subagentCountsByProject.set(pName, (subagentCountsByProject.get(pName) || 0) + cnt);
-                        totalSubagentsCount += cnt;
-                    }
+            if (subagentOutput) {
+                for (const row of subagentOutput.split(/\r?\n/)) {
+                    if (!row.trim()) continue;
+                    const [uris, cntStr] = row.split('|');
+                    const pName = extractProjectName(uris);
+                    const cnt = parseInt(cntStr, 10) || 0;
+                    subagentCountsByProject.set(pName, (subagentCountsByProject.get(pName) || 0) + cnt);
+                    totalSubagentsCount += cnt;
                 }
-            } catch (e) {}
+            }
 
             const groups = Array.from(projectMap.values())
                 .map(g => ({
@@ -645,7 +693,7 @@ module.exports = async function(query) {
                 try {
                     if (fs.existsSync(convBrainDir)) {
                         const files = fs.readdirSync(convBrainDir);
-                        const isSafeToDelete = files.length === 0 || 
+                        const isSafeToDelete = files.length === 0 ||
                             (files.length === 1 && files[0] === '.user_uploaded' && fs.readdirSync(path.join(convBrainDir, '.user_uploaded')).length === 0);
                         if (isSafeToDelete) {
                             fs.rmSync(convBrainDir, { recursive: true, force: true });
@@ -748,12 +796,12 @@ module.exports = async function(query) {
                 }
             }
 
-            return { 
-                success: true, 
-                action: 'clean_subagents', 
+            return {
+                success: true,
+                action: 'clean_subagents',
                 minAgeHours,
-                stdout, 
-                message: `Subagents older than ${minAgeHours}h successfully cleaned on Mac and PVE (recent and active subagents protected)` 
+                stdout,
+                message: `Subagents older than ${minAgeHours}h successfully cleaned on Mac and PVE (recent and active subagents protected)`
             };
         } catch (err) {
             return { success: false, error: err.message };

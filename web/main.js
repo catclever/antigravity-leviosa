@@ -19,39 +19,47 @@ import { initModelSearch } from './model_search.js';
 console.log('🚀 [Antigravity Mod] 正在加载模块化组件...');
 
 if (window === window.top) {
-    // 依次激活各大功能模块
-    initBackground();
-    initTopbar();
-    initProjectDots();
-    initDoubleClickSubmit();
-    initProjectOpener();
-    initArchiveHook();
-    initKbTrigger();
-    initSessionSwitcher();
-    initOpenPathInFinder();
-    
-    // 新增面板注入
-    initPanelInject();
-    
-    // 新增 Conversation History ⚡ 复刻中心视图
-    initHistoryView();
+    (() => {
+        if (window.__taichi_main_initialized) return;
+        window.__taichi_main_initialized = true;
+        if (window.__taichi_boot_perf) window.__taichi_boot_perf.modLoaded = performance.now();
 
-    // 新增欢迎/登录界面多账号管理与切换注入
-    initAccountLoginInject();
+        // 依次激活各大功能模块
+        initBackground();
+        initTopbar();
+        initProjectDots();
+        initDoubleClickSubmit();
+        initProjectOpener();
+        initArchiveHook();
+        initKbTrigger();
+        initSessionSwitcher();
+        initOpenPathInFinder();
+        
+        // 新增面板注入
+        initPanelInject();
+        
+        // 新增 Conversation History ⚡ 复刻中心视图
+        initHistoryView();
 
-    // 新增文件预览面板本地文件双击原地编辑 (Cmd+S / Esc)
-    initFileEditor();
+        // 新增欢迎/登录界面多账号管理与切换注入
+        initAccountLoginInject();
 
-    // 新增项目级权限恢复与并发隔离守护引擎
-    initProjectPermissions();
+        // 新增文件预览面板本地文件双击原地编辑 (Cmd+S / Esc)
+        initFileEditor();
 
-    // 新增 KitiGravity 伴生终端前端联动 (划词悬浮发送 & 代码块快捷上膛/执行)
-    initKittyCompanion();
+        // 新增项目级权限恢复与并发隔离守护引擎
+        initProjectPermissions();
 
-    // 新增模型选择器极速搜索与思考深度一键直达浮层 (Cmd+Shift+M)
-    initModelSearch();
+        // 新增 KitiGravity 伴生终端前端联动 (划词悬浮发送 & 代码块快捷上膛/执行)
+        initKittyCompanion();
 
-    console.log('✅ [Antigravity Mod] 所有模块加载完毕！');
+        // 新增模型选择器极速搜索与思考深度一键直达浮层 (Cmd+Shift+M)
+        initModelSearch();
+
+        if (window.__taichi_boot_perf) window.__taichi_boot_perf.modulesInitDone = performance.now();
+
+        console.log('✅ [Antigravity Mod] 所有模块加载完毕！');
+    })();
 } else {
     console.log('⏭️ [Antigravity Mod] 检测到处于 iframe 中，跳过执行。');
 }

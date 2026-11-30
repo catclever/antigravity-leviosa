@@ -1,8 +1,8 @@
 "use strict";
 
 /**
- * 🛡️ Antigravity Project-Level Permissions Restoration & Concurrent Isolation
- * Task ID: scoped_merge_exclusions_and_global_permissions_merge_090
+ * 🛡️ Antigravity Project-Level Permissions Restoration & Concurrent Isolation + Per-Project MCP Isolation
+ * Task ID: subagent_mcp_isolation_auto_allow_094
  *
  * Responsibilities:
  * 1. Conversation-Level Presets (Native Chat Footer):
@@ -16,7 +16,11 @@
  *    - Restores the "Project Permissions" card (`#leviosa-project-settings-perm-wrapper`) in Project Settings.
  *    - Background ConnectRPC Auto-Approval Daemon evaluates `waitingSteps` across all concurrent conversations
  *      and subagents belonging to the project without touching global `config.json`.
- * 3. UX Enhancements (Task 077):
+ * 3. Per-Project MCP Isolation Tab:
+ *    - Segmented tab (`🔌 MCP 服务隔离`) inside both Popover and Project Settings Card.
+ *    - Discovers live MCP states via `GetMcpServerStates` and syncs known servers to `project_mcp.json`.
+ *    - Enforces zero-file per-project & global-default MCP isolation via orthogonal `mcp(<server>/*)` deny rules.
+ * 4. UX Enhancements (Task 077):
  *    - Top-anchored minimalist 3-element auto-approval toast right below `#leviosa-topbar-project-perm-btn`.
  *    - Pure pill badges (`✓ read`, `× write`, etc.) + bare target paths across Popover & Settings Card + inline editor.
  *    - Bottom-up post-order Trie parent-path merge detector (`detectMergeableGrantGroups`) stopping at first common ancestor,
@@ -76,7 +80,7 @@ const GRANT_CATEGORIES = [
     { value: 'write_file', label: 'write', group: 'file', placeholder: '输入文件或目录路径，如 /Users/kael/Projects/' },
     { value: 'read_url', label: 'url', group: 'net', placeholder: '输入 URL 或域名前缀，如 https://github.com/' },
     { value: 'command', label: 'command', group: 'exec', placeholder: '输入命令或通配符，如 git * 或 npm test' },
-    { value: 'mcp', label: 'mcp', group: 'net', placeholder: '输入 MCP 工具匹配，如 kanban-task-manager:*' }
+    { value: 'mcp', label: 'mcp', group: 'net', placeholder: '输入 MCP 工具匹配，如 kanban-task-manager/* 或 server/tool' }
 ];
 
 const KNOWN_ACTION_TOKENS = new Set([
@@ -94,9 +98,15 @@ const projectPermissionsMap = new Map(); // projectId -> normalized project conf
 const projectByNameMap = new Map();      // lowercase name / workspace basename -> project config
 const convProjectIdCache = new Map();    // cascadeId -> resolved projectId
 const processedSteps = new Set();        // `${trajectoryId}:${stepIndex}`
+const liveMcpStatesMap = new Map();      // serverName -> { serverName, status, toolCount, pluginName, error }
 let cachedAgRuntime = null;
 let globalBaselineConfig = null;
 let globalRejectedMergeDirs = { local: [], remote: [] };
+let mcpPolicyState = { knownServers: [], serverPolicies: {}, serverMeta: {} };
+let lastSyncedMcpServersSig = '';
+let mcpSyncInFlight = false;
+let popoverActiveTab = 'permissions';      // 'permissions' | 'mcp'
+let settingsCardActiveTab = 'permissions'; // 'permissions' | 'mcp'
 let lastResolvedProjectId = null;
 let popoverEl = null;
 let isPopoverOpen = false;
@@ -358,7 +368,7 @@ function applySelectModePillStyle(selectEl, mode) {
     selectEl.style.border = `1px solid ${st.borderColor}`;
 }
 
-function buildNormalizedRuleFromInput(rawInput, selectedCanonicalAction, allowOverrideFromWrapped = true) {
+export function buildNormalizedRuleFromInput(rawInput, selectedCanonicalAction, allowOverrideFromWrapped = true) {
     const trimmed = String(rawInput || '').trim();
     if (!trimmed) return '';
     const m = trimmed.match(/^([a-zA-Z_][a-zA-Z0-9_-]*)\(([\s\S]*)\)$/);
@@ -368,10 +378,12 @@ function buildNormalizedRuleFromInput(rawInput, selectedCanonicalAction, allowOv
         const finalAct = allowOverrideFromWrapped
             ? shortLabelToCanonicalAction(m[1].trim())
             : shortLabelToCanonicalAction(selectedCanonicalAction);
-        return `${finalAct}(${innerTarget})`;
+        const normalizedTarget = finalAct === 'mcp' ? innerTarget.replace(/:/g, '/') : innerTarget;
+        return `${finalAct}(${normalizedTarget})`;
     }
     const canon = shortLabelToCanonicalAction(selectedCanonicalAction || 'read_file');
-    return `${canon}(${trimmed})`;
+    const normalizedTarget = canon === 'mcp' ? trimmed.replace(/:/g, '/') : trimmed;
+    return `${canon}(${normalizedTarget})`;
 }
 
 function getAutoExecDef(val) {
@@ -994,7 +1006,7 @@ async function getConnectRpcBaseAndHeaders() {
 }
 
 /**
- * Worker API Communication
+ * Worker API Communication & Live MCP Inventory
  */
 function hydrateGlobalRejectedMergeDirs(rawObj) {
     if (!rawObj || typeof rawObj !== 'object') return;
@@ -1002,6 +1014,36 @@ function hydrateGlobalRejectedMergeDirs(rawObj) {
         local: normalizeRejectedMergeDirsList(rawObj.local),
         remote: normalizeRejectedMergeDirsList(rawObj.remote)
     };
+}
+
+function hydrateMcpPolicyState(rawPolicy) {
+    if (!rawPolicy || typeof rawPolicy !== 'object') return;
+    const knownServers = Array.isArray(rawPolicy.knownServers)
+        ? Array.from(new Set(rawPolicy.knownServers.map(s => String(s || '').trim()).filter(Boolean)))
+        : [];
+    const serverPolicies = {};
+    if (rawPolicy.serverPolicies && typeof rawPolicy.serverPolicies === 'object') {
+        for (const [k, v] of Object.entries(rawPolicy.serverPolicies)) {
+            const cleanName = String(k || '').trim();
+            if (!cleanName) continue;
+            serverPolicies[cleanName] = {
+                defaultEnabled: v && typeof v === 'object' ? v.defaultEnabled !== false : true
+            };
+        }
+    }
+    const serverMeta = {};
+    if (rawPolicy.serverMeta && typeof rawPolicy.serverMeta === 'object') {
+        for (const [k, v] of Object.entries(rawPolicy.serverMeta)) {
+            const cleanName = String(k || '').trim();
+            if (!cleanName || !v || typeof v !== 'object') continue;
+            serverMeta[cleanName] = {
+                scope: v.scope === 'subagent' ? 'subagent' : 'global',
+                agentName: String(v.agentName || '').trim(),
+                pluginName: String(v.pluginName || '').trim()
+            };
+        }
+    }
+    mcpPolicyState = { knownServers, serverPolicies, serverMeta };
 }
 
 function encodePayloadBase64Url(payload) {
@@ -1031,11 +1073,15 @@ async function loadAllProjectsFromWorker() {
             if (data.globalRejectedMergeDirs) {
                 hydrateGlobalRejectedMergeDirs(data.globalRejectedMergeDirs);
             }
+            if (data.mcpPolicy) {
+                hydrateMcpPolicyState(data.mcpPolicy);
+            }
             projectPermissionsMap.delete('custom-project');
             projectByNameMap.delete('custom-project');
             for (const proj of data.projects) {
                 if (proj && proj.id !== 'custom-project') {
                     indexProjectConfig(proj);
+                    syncProjectToNativePmService(proj);
                 }
             }
             return data;
@@ -1083,12 +1129,193 @@ async function saveProjectToWorker(payload) {
         if (data.globalRejectedMergeDirs) {
             hydrateGlobalRejectedMergeDirs(data.globalRejectedMergeDirs);
         }
+        if (data.mcpPolicy) {
+            hydrateMcpPolicyState(data.mcpPolicy);
+        }
         indexProjectConfig(data.project);
+        syncProjectToNativePmService(data.project);
         if (Array.isArray(data.projects)) {
-            for (const p of data.projects) indexProjectConfig(p);
+            for (const p of data.projects) {
+                if (p && p.id !== 'custom-project') {
+                    indexProjectConfig(p);
+                    syncProjectToNativePmService(p);
+                }
+            }
         }
     }
     return data;
+}
+
+async function syncMcpServersToWorker(serverNames) {
+    if (mcpSyncInFlight) return null;
+    const cleanServers = Array.from(new Set(
+        (Array.isArray(serverNames) ? serverNames : [])
+            .map(s => String(s || '').trim())
+            .filter(Boolean)
+    ));
+    if (cleanServers.length === 0) return null;
+
+    mcpSyncInFlight = true;
+    try {
+        const b64Url = encodePayloadBase64Url({ servers: cleanServers });
+        const params = new URLSearchParams({
+            action: 'sync_mcp_servers',
+            nocache: '1',
+            _t: String(Date.now()),
+            payload_b64: b64Url
+        });
+        const res = await fetch(`${WORKER_API_URL}?${params.toString()}`);
+        const data = await res.json();
+        if (data && data.success) {
+            if (data.mcpPolicy) {
+                hydrateMcpPolicyState(data.mcpPolicy);
+            }
+            if (Array.isArray(data.projects)) {
+                for (const p of data.projects) {
+                    if (p && p.id !== 'custom-project') {
+                        indexProjectConfig(p);
+                        syncProjectToNativePmService(p);
+                    }
+                }
+            }
+            lastSyncedMcpServersSig = [...cleanServers].sort().join('|');
+        }
+        return data;
+    } catch (err) {
+        console.warn('[Project Permissions] Failed to sync MCP servers to worker:', err);
+        return null;
+    } finally {
+        mcpSyncInFlight = false;
+    }
+}
+
+async function saveMcpPolicyToWorker(payload) {
+    try {
+        const safePayload = payload || {};
+        const b64Url = encodePayloadBase64Url(safePayload);
+        const params = new URLSearchParams({
+            action: 'save_mcp_policy',
+            nocache: '1',
+            _t: String(Date.now()),
+            payload_b64: b64Url
+        });
+        if (safePayload.projectId) params.set('projectId', String(safePayload.projectId));
+        if (safePayload.projectName) params.set('projectName', String(safePayload.projectName));
+
+        const res = await fetch(`${WORKER_API_URL}?${params.toString()}`);
+        const data = await res.json();
+        if (data && data.success) {
+            if (data.mcpPolicy) {
+                hydrateMcpPolicyState(data.mcpPolicy);
+            }
+            if (data.project && data.project.id !== 'custom-project') {
+                indexProjectConfig(data.project);
+                syncProjectToNativePmService(data.project);
+            }
+            if (Array.isArray(data.projects)) {
+                for (const p of data.projects) {
+                    if (p && p.id !== 'custom-project') {
+                        indexProjectConfig(p);
+                        syncProjectToNativePmService(p);
+                    }
+                }
+            }
+        }
+        return data;
+    } catch (err) {
+        console.warn('[Project Permissions] Failed to save MCP policy to worker:', err);
+        return { success: false, error: err.message || String(err) };
+    }
+}
+
+function normalizeLiveMcpStatus(st, toolCount, errorStr) {
+    if (errorStr) return 'error';
+    if (st?.needsPluginSignIn || st?.authUrl) return 'auth';
+    const rawStatus = st?.status;
+    if (typeof rawStatus === 'string') {
+        const upper = rawStatus.toUpperCase();
+        if (upper.includes('ERROR') || upper.includes('FAIL')) return 'error';
+        if (upper.includes('AUTH') || upper.includes('SIGNIN') || upper.includes('SIGN_IN')) return 'auth';
+        if (upper.includes('READY') || upper.includes('CONNECTED')) return 'ready';
+        if (upper.includes('LOAD') || upper.includes('PENDING') || upper.includes('INIT') || upper.includes('CONNECTING')) return 'loading';
+        if (upper.includes('IDLE') || upper.includes('DISCONNECT') || upper.includes('UNSPECIFIED')) return 'idle';
+    }
+    if (toolCount > 0) return 'ready';
+    if (typeof rawStatus === 'number') {
+        if (rawStatus === 3) return 'error';
+        if (rawStatus === 4) return 'auth';
+        if (rawStatus === 2) return 'ready';
+        if (rawStatus === 1) return 'loading';
+    }
+    return 'idle';
+}
+
+async function fetchLiveMcpServerStates(forceSync = false) {
+    try {
+        const { baseUrl, headers } = await getConnectRpcBaseAndHeaders();
+        const res = await fetch(`${baseUrl}/exa.language_server_pb.LanguageServerService/GetMcpServerStates`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({})
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        const rawStates = data?.states;
+        const statesList = Array.isArray(rawStates)
+            ? rawStates
+            : (rawStates && typeof rawStates === 'object' ? Object.values(rawStates) : []);
+
+        liveMcpStatesMap.clear();
+        const liveNames = [];
+        for (const st of statesList) {
+            if (!st || typeof st !== 'object') continue;
+            const serverName = String(st?.spec?.serverName || st?.serverName || st?.spec?.name || st?.name || '').trim();
+            if (!serverName) continue;
+
+            const toolCount = Array.isArray(st?.tools) ? st.tools.length : 0;
+            const pluginName = String(st?.spec?.pluginName || st?.pluginName || '').trim();
+            const error = String(st?.error || '').trim();
+            const status = normalizeLiveMcpStatus(st, toolCount, error);
+
+            liveMcpStatesMap.set(serverName, {
+                serverName,
+                status,
+                toolCount,
+                pluginName,
+                error
+            });
+            if (!liveNames.includes(serverName)) {
+                liveNames.push(serverName);
+            }
+        }
+
+        const sortedNames = [...liveNames].sort();
+        const syncSig = sortedNames.join('|');
+        const knownSet = new Set(mcpPolicyState.knownServers || []);
+        const hasUnknownServer = sortedNames.some(name => !knownSet.has(name));
+
+        /**
+         * Bug Fix Documentation:
+         * 1. Specific Problem Fixed:
+         *    Previously `syncMcpServersToWorker` only fired on `hasUnknownServer` or `forceSync`, so
+         *    the initial boot poll never pruned stale/phantom entries (e.g. "gemini-api-docs") already
+         *    saved in `project_mcp.json` when all live server names were already present in `knownServers`.
+         * 2. Resolution Logic:
+         *    Trigger sync whenever `hasUnknownServer`, `syncSig !== lastSyncedMcpServersSig` (including
+         *    the first non-empty fetch per session where `lastSyncedMcpServersSig === ''`), or `forceSync`.
+         * 3. Caveats for Subsequent Development:
+         *    Keep `lastSyncedMcpServersSig` updated on successful sync so 15s background polling does not
+         *    repeat `sync_mcp_servers` calls when the live server set has not changed.
+         */
+        if (sortedNames.length > 0 && (hasUnknownServer || syncSig !== lastSyncedMcpServersSig || forceSync)) {
+            await syncMcpServersToWorker(sortedNames);
+        }
+
+        return liveMcpStatesMap;
+    } catch (err) {
+        console.warn('[Project Permissions] Failed to fetch live MCP server states:', err);
+        return null;
+    }
 }
 
 async function saveGlobalRejectedMergeDirsToWorker(scope, nextList) {
@@ -1321,10 +1548,11 @@ async function syncProjectToNativePmService(projConfig) {
             }
         }
 
+        const effectiveGrants = projConfig.effectivePermissionGrants || projConfig.permissionGrants || {};
         if (rawProj.permissionGrants && rawProj.permissionGrants.permissionGrants) {
-            rawProj.permissionGrants.permissionGrants.allow = [...(projConfig.permissionGrants?.allow || [])];
-            rawProj.permissionGrants.permissionGrants.deny = [...(projConfig.permissionGrants?.deny || [])];
-            rawProj.permissionGrants.permissionGrants.ask = [...(projConfig.permissionGrants?.ask || [])];
+            rawProj.permissionGrants.permissionGrants.allow = [...(effectiveGrants.allow || [])];
+            rawProj.permissionGrants.permissionGrants.deny = [...(effectiveGrants.deny || [])];
+            rawProj.permissionGrants.permissionGrants.ask = [...(effectiveGrants.ask || [])];
         }
 
         return true;
@@ -1471,28 +1699,52 @@ export function matchGrantList(grantList, action, target) {
     return null;
 }
 
-function evaluatePermissionStep(projConfig, rawAction, targetValue, isUnsandboxed = false) {
-    if (!projConfig || !projConfig.enabled) {
-        return { decision: 'skip', reason: 'project override disabled' };
+export function evaluatePermissionStep(projConfig, rawAction, targetValue, isUnsandboxed = false) {
+    if (!projConfig) {
+        return { decision: 'skip', reason: 'project override missing' };
     }
 
     const normAction = shortLabelToCanonicalAction(rawAction);
-    const grants = projConfig.permissionGrants || { allow: [], deny: [], ask: [] };
+    const effectiveGrants = projConfig.effectivePermissionGrants || projConfig.permissionGrants || { allow: [], deny: [], ask: [] };
+
+    if (!projConfig.enabled) {
+        if (normAction === 'mcp') {
+            const matchedMcpDeny = matchGrantList(effectiveGrants.deny, rawAction, targetValue);
+            if (matchedMcpDeny) {
+                return { decision: 'deny', reason: `命中项目 MCP 隔离规则 ${matchedMcpDeny}` };
+            }
+            const enabledSubagentSet = new Set(
+                Array.isArray(projConfig?.mcpState?.enabledSubagentServers)
+                    ? projConfig.mcpState.enabledSubagentServers.map(s => String(s || '').trim().toLowerCase()).filter(Boolean)
+                    : []
+            );
+            if (enabledSubagentSet.size > 0) {
+                const matchedMcpAllow = matchGrantList(effectiveGrants.allow, rawAction, targetValue);
+                if (matchedMcpAllow) {
+                    const wholeMatch = String(matchedMcpAllow).trim().match(/^mcp\(([^\/:*\s]+)[\/:]\*\)$/i);
+                    if (wholeMatch && enabledSubagentSet.has(wholeMatch[1].trim().toLowerCase())) {
+                        return { decision: 'allow', reason: `命中子代理 MCP 自动放行规则 ${matchedMcpAllow}` };
+                    }
+                }
+            }
+        }
+        return { decision: 'skip', reason: 'project override disabled' };
+    }
 
     // 1. Check DENY rules first (highest priority)
-    const matchedDeny = matchGrantList(grants.deny, rawAction, targetValue);
+    const matchedDeny = matchGrantList(effectiveGrants.deny, rawAction, targetValue);
     if (matchedDeny) {
         return { decision: 'deny', reason: `命中项目拒绝规则 ${matchedDeny}` };
     }
 
     // 2. Check ASK rules second
-    const matchedAsk = matchGrantList(grants.ask, rawAction, targetValue);
+    const matchedAsk = matchGrantList(effectiveGrants.ask, rawAction, targetValue);
     if (matchedAsk) {
         return { decision: 'ask', reason: `命中项目询问规则 ${matchedAsk}` };
     }
 
     // 3. Check ALLOW rules third
-    const matchedAllow = matchGrantList(grants.allow, rawAction, targetValue);
+    const matchedAllow = matchGrantList(effectiveGrants.allow, rawAction, targetValue);
     if (matchedAllow) {
         return { decision: 'allow', reason: `命中项目白名单 ${matchedAllow}` };
     }
@@ -1638,7 +1890,7 @@ async function scanAndAutoApproveWaitingSteps() {
         if (!projectId) continue;
 
         const projConfig = projectPermissionsMap.get(projectId);
-        if (!projConfig || !projConfig.enabled) continue;
+        if (!projConfig) continue;
 
         for (const ws of waitingSteps) {
             const permInfo = extractWaitingStepPermission(ws);
@@ -1841,6 +2093,14 @@ function ensureStylesInjected() {
         }
         #leviosa-topbar-project-perm-btn[data-enabled="true"] .leviosa-topbar-perm-dot {
             display: block;
+        }
+        #leviosa-topbar-project-perm-btn[data-mcp-isolated="true"]:not([data-enabled="true"]) {
+            opacity: 0.92;
+        }
+        #leviosa-topbar-project-perm-btn[data-mcp-isolated="true"]:not([data-enabled="true"]) .leviosa-topbar-perm-dot {
+            display: block;
+            background-color: #38bdf8 !important;
+            box-shadow: 0 0 5px rgba(56, 189, 248, 0.85);
         }
         #leviosa-project-perm-popover {
             position: fixed;
@@ -2225,6 +2485,202 @@ function ensureStylesInjected() {
             border: 1px solid rgba(16, 185, 129, 0.28);
             color: #e2e8f0;
         }
+        .leviosa-perm-tabs {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 7px 14px;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+            background: rgba(255, 255, 255, 0.015);
+            flex-shrink: 0;
+        }
+        .leviosa-perm-tab {
+            flex: 1;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            padding: 5px 10px;
+            border-radius: 7px;
+            border: 1px solid transparent;
+            background: transparent;
+            color: #94a3b8;
+            font-size: 11.5px;
+            font-weight: 500;
+            cursor: pointer;
+            white-space: nowrap;
+            transition: all 0.15s ease;
+        }
+        .leviosa-perm-tab:hover {
+            color: #e2e8f0;
+            background: rgba(255, 255, 255, 0.05);
+        }
+        .leviosa-perm-tab[data-active="true"] {
+            background: rgba(56, 189, 248, 0.14);
+            border-color: rgba(56, 189, 248, 0.34);
+            color: #f0f9ff;
+            font-weight: 600;
+        }
+        .leviosa-perm-tab-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-width: 18px;
+            height: 16px;
+            padding: 0 5px;
+            border-radius: 999px;
+            font-size: 10px;
+            font-weight: 600;
+            background: rgba(148, 163, 184, 0.18);
+            color: #cbd5e1;
+        }
+        .leviosa-perm-tab[data-active="true"] .leviosa-perm-tab-badge {
+            background: rgba(56, 189, 248, 0.25);
+            color: #7dd3fc;
+        }
+        .leviosa-mcp-banner {
+            padding: 8px 10px;
+            border-radius: 8px;
+            background: rgba(56, 189, 248, 0.08);
+            border: 1px solid rgba(56, 189, 248, 0.22);
+            font-size: 11px;
+            line-height: 1.45;
+            color: #bae6fd;
+        }
+        .leviosa-mcp-list {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+        .leviosa-mcp-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            padding: 7px 10px;
+            border-radius: 8px;
+            background: rgba(255, 255, 255, 0.03);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            transition: background-color 0.15s ease, border-color 0.15s ease;
+        }
+        .leviosa-mcp-row:hover {
+            background: rgba(255, 255, 255, 0.055);
+            border-color: rgba(255, 255, 255, 0.14);
+        }
+        .leviosa-mcp-row[data-enabled="false"] {
+            background: rgba(239, 68, 68, 0.045);
+            border-color: rgba(239, 68, 68, 0.20);
+        }
+        .leviosa-mcp-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            flex-shrink: 0;
+        }
+        .leviosa-mcp-tag {
+            font-size: 9.5px;
+            padding: 1px 5px;
+            border-radius: 4px;
+            background: rgba(148, 163, 184, 0.15);
+            color: #94a3b8;
+            white-space: nowrap;
+        }
+        .leviosa-mcp-override-tag {
+            font-size: 9.5px;
+            padding: 1px 5px;
+            border-radius: 4px;
+            background: rgba(56, 189, 248, 0.16);
+            color: #7dd3fc;
+            border: 1px solid rgba(56, 189, 248, 0.30);
+            white-space: nowrap;
+        }
+        #leviosa-project-perm-popover .leviosa-mcp-subagent-tag,
+        #leviosa-project-settings-perm-card .leviosa-mcp-subagent-tag {
+            font-size: 9.5px;
+            padding: 1px 5px;
+            border-radius: 4px;
+            background: rgba(167, 139, 250, 0.16);
+            color: #c4b5fd;
+            border: 1px solid rgba(167, 139, 250, 0.34);
+            white-space: nowrap;
+        }
+        #leviosa-project-perm-popover .leviosa-mcp-subagent-hint,
+        #leviosa-project-settings-perm-card .leviosa-mcp-subagent-hint {
+            font-size: 10px;
+            color: #a78bfa;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        #leviosa-project-perm-popover .leviosa-mcp-row[data-enabled="false"] .leviosa-mcp-subagent-hint,
+        #leviosa-project-settings-perm-card .leviosa-mcp-row[data-enabled="false"] .leviosa-mcp-subagent-hint {
+            color: #94a3b8;
+        }
+        .leviosa-mcp-reset-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 18px;
+            height: 18px;
+            padding: 0;
+            border-radius: 4px;
+            background: rgba(56, 189, 248, 0.10);
+            border: 1px solid rgba(56, 189, 248, 0.28);
+            color: #7dd3fc;
+            font-size: 11px;
+            line-height: 1;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+        .leviosa-mcp-reset-btn:hover {
+            background: rgba(56, 189, 248, 0.22);
+            color: #f0f9ff;
+        }
+        .leviosa-mcp-default-pill {
+            padding: 3px 8px;
+            border-radius: 999px;
+            font-size: 10.5px;
+            font-weight: 500;
+            cursor: pointer;
+            white-space: nowrap;
+            border: 1px solid rgba(148, 163, 184, 0.28);
+            background: rgba(148, 163, 184, 0.12);
+            color: #cbd5e1;
+            transition: all 0.15s ease;
+        }
+        .leviosa-mcp-default-pill:hover {
+            border-color: rgba(148, 163, 184, 0.48);
+            background: rgba(148, 163, 184, 0.22);
+        }
+        .leviosa-mcp-default-pill[data-default-enabled="false"] {
+            border-color: rgba(245, 158, 11, 0.40);
+            background: rgba(245, 158, 11, 0.14);
+            color: #fcd34d;
+        }
+        .leviosa-mcp-default-pill[data-default-enabled="false"]:hover {
+            border-color: rgba(245, 158, 11, 0.65);
+            background: rgba(245, 158, 11, 0.24);
+        }
+        .leviosa-mcp-refresh-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 24px;
+            height: 22px;
+            padding: 0;
+            border-radius: 6px;
+            background: rgba(56, 189, 248, 0.10);
+            border: 1px solid rgba(56, 189, 248, 0.28);
+            color: #7dd3fc;
+            font-size: 13px;
+            line-height: 1;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+        .leviosa-mcp-refresh-btn:hover {
+            background: rgba(56, 189, 248, 0.22);
+            color: #f0f9ff;
+        }
     `;
     if (style.textContent !== cssText) {
         style.textContent = cssText;
@@ -2296,11 +2752,27 @@ function maintainTopbarPermissionButton() {
         legacyFooterBadge.remove();
     }
 
+    const projConfig = resolveCurrentUiProject();
+    const existingBtn = document.getElementById('leviosa-topbar-project-perm-btn');
+    if (
+        existingBtn &&
+        existingBtn.isConnected &&
+        existingBtn.parentElement &&
+        (
+            existingBtn.parentElement.classList?.contains('agy-layout-vars') ||
+            existingBtn.nextElementSibling?.getAttribute?.('data-testid') === 'project-selector-trigger' ||
+            existingBtn.nextElementSibling?.getAttribute?.('data-testid') === 'breadcrumb-segment' ||
+            Boolean(existingBtn.nextElementSibling?.querySelector?.('[data-testid="breadcrumb-segment"]'))
+        )
+    ) {
+        updateTopbarButtonDisplay(existingBtn, projConfig);
+        return;
+    }
+
     const anchor = findTopbarProjectNameAnchor();
     if (!anchor || !anchor.container) return;
 
-    const projConfig = resolveCurrentUiProject();
-    let btn = document.getElementById('leviosa-topbar-project-perm-btn');
+    let btn = existingBtn;
 
     if (!btn) {
         btn = document.createElement('button');
@@ -2353,8 +2825,9 @@ function updateTopbarButtonDisplay(btnEl, projConfig) {
         if (btnEl.getAttribute('data-render-sig') === 'none') return;
         btnEl.setAttribute('data-render-sig', 'none');
         btnEl.setAttribute('data-enabled', 'false');
-        btnEl.title = '项目权限 (未启用独立覆盖)\n点击配置当前项目独立文件与执行权限';
-        btnEl.setAttribute('aria-label', 'Project Permissions');
+        btnEl.setAttribute('data-mcp-isolated', 'false');
+        btnEl.title = '项目权限与 MCP (未启用独立覆盖)\n点击配置当前项目独立权限与 MCP 隔离';
+        btnEl.setAttribute('aria-label', 'Project Permissions & MCP');
         btnEl.innerHTML = shieldOutlineSvg;
         return;
     }
@@ -2363,18 +2836,59 @@ function updateTopbarButtonDisplay(btnEl, projConfig) {
     const grantsCount = (projConfig.permissionGrants?.allow?.length || 0) + (projConfig.permissionGrants?.deny?.length || 0);
     const execDef = getAutoExecDef(projConfig.settings?.autoExecutionPolicy);
     const fileDef = getFilePolicyDef(projConfig.settings?.fileAccessPolicy);
-    const sig = `${projConfig.id}:${enabled}:${execDef.value}:${fileDef.value}:${grantsCount}`;
+    const mcpState = projConfig.mcpState || {};
+    const mcpServersObj = mcpState.servers && typeof mcpState.servers === 'object' ? mcpState.servers : null;
+    let mcpEnabledCount = Number(mcpState.enabledCount || 0);
+    let mcpTotalCount = Number(mcpState.totalCount || 0);
+    let subagentEnabledCount = 0;
+
+    // Keep Topbar global MCP status strictly reflecting runtime global MCPs (in liveMcpStatesMap
+    // when available, or non-subagent servers before the first live poll) so Default-OFF subagent
+    // MCPs do not break the "N/N 可用" status tooltip or falsely mark projects as isolated.
+    if (mcpServersObj && Object.keys(mcpServersObj).length > 0) {
+        const entries = Object.entries(mcpServersObj);
+        const globalEntries = entries.filter(([srvName, info]) => {
+            const metaScope = info?.scope || mcpPolicyState.serverMeta?.[srvName]?.scope || 'global';
+            if (liveMcpStatesMap.size > 0) {
+                return liveMcpStatesMap.has(srvName) && metaScope !== 'subagent';
+            }
+            return metaScope !== 'subagent';
+        });
+        if (globalEntries.length > 0 || liveMcpStatesMap.size > 0) {
+            mcpTotalCount = globalEntries.length;
+            mcpEnabledCount = globalEntries.filter(([, info]) => Boolean(info?.enabled)).length;
+        }
+        subagentEnabledCount = entries.filter(([srvName, info]) => {
+            const metaScope = info?.scope || mcpPolicyState.serverMeta?.[srvName]?.scope || 'global';
+            return metaScope === 'subagent' && Boolean(info?.enabled);
+        }).length;
+    }
+
+    const mcpOverrideCount = Number(mcpState.overrideCount || 0);
+    const mcpBlockedCount = Math.max(0, mcpTotalCount - mcpEnabledCount);
+    const mcpIsolated = mcpBlockedCount > 0;
+    const sig = `${projConfig.id}:${enabled}:${execDef.value}:${fileDef.value}:${grantsCount}:${mcpEnabledCount}/${mcpTotalCount}:${subagentEnabledCount}:${mcpOverrideCount}`;
 
     if (btnEl.getAttribute('data-render-sig') === sig) return;
     btnEl.setAttribute('data-render-sig', sig);
     btnEl.setAttribute('data-enabled', enabled ? 'true' : 'false');
-    btnEl.setAttribute('aria-label', `Project Permissions (${projConfig.name})`);
+    btnEl.setAttribute('data-mcp-isolated', mcpIsolated ? 'true' : 'false');
+    btnEl.setAttribute('aria-label', `Project Permissions & MCP (${projConfig.name})`);
+
+    const mcpLineParts = [];
+    if (mcpTotalCount > 0) {
+        mcpLineParts.push(`${mcpEnabledCount}/${mcpTotalCount} 可用${mcpBlockedCount > 0 ? ` (已隔离 ${mcpBlockedCount} 项)` : ''}`);
+    }
+    if (subagentEnabledCount > 0) {
+        mcpLineParts.push(`子代理按需已放行 ${subagentEnabledCount} 项`);
+    }
+    const mcpLine = mcpLineParts.length > 0 ? `\nMCP 服务: ${mcpLineParts.join(' · ')}` : '';
 
     if (enabled) {
-        btnEl.title = `项目权限已启用: ${projConfig.name} (${grantsCount} 条规则)\n执行权限: ${execDef.shortLabel} | 文件权限: ${fileDef.shortLabel}\n点击配置项目文件与执行权限`;
+        btnEl.title = `项目权限已启用: ${projConfig.name} (${grantsCount} 条规则)\n执行权限: ${execDef.shortLabel} | 文件权限: ${fileDef.shortLabel}${mcpLine}\n点击配置项目权限与 MCP 隔离`;
         btnEl.innerHTML = shieldCheckSvg;
     } else {
-        btnEl.title = `项目权限 (未启用独立覆盖): ${projConfig.name}${grantsCount > 0 ? ` (已存 ${grantsCount} 条规则)` : ''}\n点击开启当前项目独立文件与执行权限`;
+        btnEl.title = `项目权限 (未启用独立覆盖): ${projConfig.name}${grantsCount > 0 ? ` (已存 ${grantsCount} 条规则)` : ''}${mcpLine}\n点击配置项目权限与 MCP 隔离`;
         btnEl.innerHTML = shieldOutlineSvg;
     }
 }
@@ -2593,6 +3107,135 @@ function renderMergeCandidatesBoxUI(boxEl, { candidateGroups, onRejectGroup, onC
 /**
  * Build interactive inner HTML and bind events for either Floating Popover or Project Settings Card
  */
+function buildLiveMcpSigSummary() {
+    const parts = [];
+    for (const k of Array.from(liveMcpStatesMap.keys()).sort()) {
+        const st = liveMcpStatesMap.get(k);
+        parts.push(`${k}:${st?.status || 'idle'}:${st?.toolCount || 0}:${st?.error || ''}`);
+    }
+    return parts.join('|');
+}
+
+function buildSettingsCardSig(projConfig) {
+    if (!projConfig) return 'none';
+    return JSON.stringify({
+        id: projConfig.id,
+        enabled: Boolean(projConfig.enabled),
+        activeTab: settingsCardActiveTab,
+        settings: projConfig.settings || {},
+        grants: projConfig.permissionGrants || {},
+        rejectedMergeDirs: projConfig.rejectedMergeDirs || [],
+        mcpState: projConfig.mcpState || {},
+        mcpPolicyKnown: mcpPolicyState.knownServers || [],
+        mcpPolicyMeta: mcpPolicyState.serverMeta || {},
+        liveMcp: buildLiveMcpSigSummary()
+    });
+}
+
+function buildEffectiveMcpRows(projConfig) {
+    // Do NOT include Object.keys(mcpPolicyState.serverPolicies) here so remembered
+    // defaultEnabled=false policies for inactive/uninstalled servers never appear as phantom rows.
+    const allNames = new Set([
+        ...Object.keys(projConfig?.mcpState?.servers || {}),
+        ...(Array.isArray(mcpPolicyState.knownServers) ? mcpPolicyState.knownServers : []),
+        ...Array.from(liveMcpStatesMap.keys())
+    ]);
+    const sortedNames = Array.from(allNames)
+        .map(s => String(s || '').trim())
+        .filter(Boolean)
+        .sort((a, b) => {
+            const cmp = a.toLowerCase().localeCompare(b.toLowerCase());
+            if (cmp !== 0) return cmp;
+            return a < b ? -1 : a > b ? 1 : 0;
+        });
+
+    const rows = [];
+    let enabledCount = 0;
+    for (const serverName of sortedNames) {
+        const srvPolicy = projConfig?.mcpState?.servers?.[serverName];
+        const meta = mcpPolicyState.serverMeta?.[serverName] || null;
+        const scope = (srvPolicy?.scope === 'subagent' || meta?.scope === 'subagent') ? 'subagent' : 'global';
+        const agentName = String(srvPolicy?.agentName || meta?.agentName || '').trim();
+        const fallbackDefault = scope === 'subagent' ? false : true;
+        const storedDefault = mcpPolicyState.serverPolicies?.[serverName]?.defaultEnabled;
+        const defaultEnabled = srvPolicy
+            ? srvPolicy.defaultEnabled !== false
+            : (typeof storedDefault === 'boolean' ? storedDefault : fallbackDefault);
+        const hasOverride = Boolean(srvPolicy?.hasOverride);
+        const enabled = srvPolicy ? Boolean(srvPolicy.enabled) : defaultEnabled;
+        if (enabled) enabledCount++;
+
+        const live = liveMcpStatesMap.get(serverName) || null;
+        rows.push({
+            serverName,
+            enabled,
+            defaultEnabled,
+            hasOverride,
+            scope,
+            agentName,
+            status: live?.status || 'idle',
+            toolCount: Number(live?.toolCount || 0),
+            pluginName: String(live?.pluginName || srvPolicy?.pluginName || meta?.pluginName || '').trim(),
+            error: live?.error || ''
+        });
+    }
+
+    return {
+        rows,
+        enabledCount,
+        totalCount: rows.length
+    };
+}
+
+function getLiveMcpStatusVisual(row) {
+    if (row.status === 'ready') {
+        return {
+            color: '#10b981',
+            shadow: '0 0 6px rgba(16, 185, 129, 0.75)',
+            title: row.toolCount > 0 ? `连接就绪 (${row.toolCount} tools)` : '连接就绪'
+        };
+    }
+    if (row.status === 'loading') {
+        return {
+            color: '#f59e0b',
+            shadow: '0 0 6px rgba(245, 158, 11, 0.75)',
+            title: '正在连接 / 加载中'
+        };
+    }
+    if (row.status === 'auth') {
+        return {
+            color: '#f59e0b',
+            shadow: '0 0 6px rgba(245, 158, 11, 0.75)',
+            title: '需要认证 / 登录'
+        };
+    }
+    if (row.status === 'error') {
+        return {
+            color: '#ef4444',
+            shadow: '0 0 6px rgba(239, 68, 68, 0.75)',
+            title: row.error ? `连接异常: ${row.error}` : '连接异常'
+        };
+    }
+    if (row.scope === 'subagent' && row.status === 'idle') {
+        return {
+            color: '#a78bfa',
+            shadow: '0 0 6px rgba(167, 139, 250, 0.75)',
+            title: `子代理按需拉起 (${row.agentName || row.serverName})：项目开启将自动放行 mcp(${row.serverName}/*) 免审批弹窗，关闭则拦截`
+        };
+    }
+    return {
+        color: '#64748b',
+        shadow: 'none',
+        title: '未知 / 未连接或离线'
+    };
+}
+
+function truncateMcpError(errStr, maxLen = 72) {
+    const clean = String(errStr || '').replace(/[\r\n]+/g, ' ').trim();
+    if (!clean) return '';
+    return clean.length > maxLen ? clean.slice(0, maxLen - 1) + '…' : clean;
+}
+
 function renderPermissionConfigControls(containerEl, projConfig, isEmbeddedCard = false) {
     if (!containerEl) return;
     if (!projConfig) {
@@ -2604,6 +3247,7 @@ function renderPermissionConfigControls(containerEl, projConfig, isEmbeddedCard 
         return;
     }
 
+    const activeTab = isEmbeddedCard ? settingsCardActiveTab : popoverActiveTab;
     const enabled = Boolean(projConfig.enabled);
     const settings = projConfig.settings || {};
     const grants = projConfig.permissionGrants || { allow: [], deny: [], ask: [] };
@@ -2618,135 +3262,219 @@ function renderPermissionConfigControls(containerEl, projConfig, isEmbeddedCard 
         ...askList.map(r => ({ mode: 'ask', rule: r }))
     ];
 
+    const mcpInventory = buildEffectiveMcpRows(projConfig);
     const defaultCat = GRANT_CATEGORIES[0];
 
     containerEl.innerHTML = `
-        <div style="display:flex;align-items:center;justify-content:space-between;padding:${isEmbeddedCard ? '12px 16px' : '10px 14px'};border-bottom:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.02);">
-            <div style="display:flex;align-items:center;gap:7px;">
-                <span style="font-size:14px;">🛡️</span>
-                <span style="font-size:13px;font-weight:600;color:#f8fafc;" title="${escapeHtml(projConfig.name)}">项目权限</span>
-                <span style="font-size:10.5px;font-weight:500;padding:1.5px 7px;border-radius:999px;background:${enabled ? 'rgba(16,185,129,0.18)' : 'rgba(148,163,184,0.15)'};color:${enabled ? '#6ee7b7' : '#94a3b8'};">
-                    ${enabled ? '已启用' : '未启用'}
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:${isEmbeddedCard ? '12px 16px' : '10px 14px'};border-bottom:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.02);">
+            <div style="display:flex;align-items:center;gap:7px;min-width:0;flex:1;">
+                <span style="font-size:14px;flex-shrink:0;">🛡️</span>
+                <span style="font-size:13px;font-weight:600;color:#f8fafc;white-space:nowrap;flex-shrink:0;">项目权限与 MCP</span>
+                <span style="font-size:10.5px;font-weight:500;padding:1.5px 7px;border-radius:999px;background:rgba(148,163,184,0.15);color:#cbd5e1;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(projConfig.name)}">
+                    ${escapeHtml(projConfig.name)}
                 </span>
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                ${activeTab === 'permissions' ? `
+                <span style="font-size:10.5px;font-weight:500;padding:1.5px 7px;border-radius:999px;background:${enabled ? 'rgba(16,185,129,0.18)' : 'rgba(148,163,184,0.15)'};color:${enabled ? '#6ee7b7' : '#94a3b8'};white-space:nowrap;">
+                    ${enabled ? '已启用' : '未启用'}
+                </span>
                 <button type="button" class="leviosa-perm-toggle" data-action="toggle-enabled" data-checked="${enabled ? 'true' : 'false'}" aria-label="Toggle project permission override">
                     <span class="leviosa-perm-toggle-knob"></span>
                 </button>
+                ` : `
+                <span style="font-size:10.5px;font-weight:500;padding:1.5px 7px;border-radius:999px;background:rgba(56,189,248,0.16);color:#7dd3fc;border:1px solid rgba(56,189,248,0.28);white-space:nowrap;">
+                    硬隔离生效中
+                </span>
+                <button type="button" class="leviosa-mcp-refresh-btn" data-action="refresh-mcp-states" title="刷新实时 MCP 状态" aria-label="刷新实时 MCP 状态">↻</button>
+                `}
                 ${!isEmbeddedCard ? `<button type="button" data-action="close-popover" style="background:transparent;border:none;color:#94a3b8;cursor:pointer;font-size:15px;padding:2px 4px;" title="关闭">✕</button>` : ''}
             </div>
         </div>
 
-        <div class="leviosa-perm-scroll" style="opacity:${enabled ? '1' : '0.8'};">
-            ${isEmbeddedCard ? `
-            <!-- Section 1: Execution Permissions (仅设置面板展示，快捷面板由对话底栏预设接管) -->
-            <div class="leviosa-perm-section-box">
-                <div style="display:flex;align-items:center;justify-content:space-between;">
-                    <span style="font-size:11.5px;font-weight:600;color:#e2e8f0;">⚡ 执行权限 (Execution Permissions)</span>
-                    <span style="font-size:10.5px;color:#64748b;">终端命令与沙盒</span>
-                </div>
+        <div class="leviosa-perm-tabs" role="tablist">
+            <button type="button" role="tab" class="leviosa-perm-tab" data-tab="permissions" data-active="${activeTab === 'permissions' ? 'true' : 'false'}" aria-selected="${activeTab === 'permissions' ? 'true' : 'false'}">
+                <span>🛡️ 文件与执行权限</span>
+                <span class="leviosa-perm-tab-badge">${allRules.length}</span>
+            </button>
+            <button type="button" role="tab" class="leviosa-perm-tab" data-tab="mcp" data-active="${activeTab === 'mcp' ? 'true' : 'false'}" aria-selected="${activeTab === 'mcp' ? 'true' : 'false'}">
+                <span>🔌 MCP 服务隔离</span>
+                <span class="leviosa-perm-tab-badge">${mcpInventory.enabledCount}/${mcpInventory.totalCount}</span>
+            </button>
+        </div>
 
-                <div class="leviosa-perm-row">
-                    <span style="color:#94a3b8;">终端命令自动执行 (Terminal Auto-Execution)</span>
-                    <select class="leviosa-perm-select" data-field="autoExecutionPolicy">
-                        ${AUTO_EXEC_OPTIONS.map(o => `<option value="${o.value}" ${settings.autoExecutionPolicy === o.value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
-                    </select>
-                </div>
-
-                <div class="leviosa-perm-row">
-                    <span style="color:#94a3b8;">启用终端沙盒隔离 (Terminal Sandbox)</span>
-                    <input type="checkbox" data-field="sandboxMode" ${settings.sandboxMode !== false ? 'checked' : ''} style="cursor:pointer;accent-color:#10b981;width:14px;height:14px;" />
-                </div>
-            </div>
-            ` : ''}
-
-            <!-- Section 2: File & Network Permissions (文件与网络权限) -->
-            <div class="leviosa-perm-section-box">
-                <div style="display:flex;align-items:center;justify-content:space-between;">
-                    <span style="font-size:11.5px;font-weight:600;color:#e2e8f0;">📂 文件与网络权限 (File &amp; Network Access)</span>
-                    <span style="font-size:10.5px;color:#64748b;">跨工作区读写与外部 URL</span>
-                </div>
-
-                <div class="leviosa-perm-row">
-                    <span style="color:#94a3b8;">跨目录文件读写 (Non-Workspace File Access)</span>
-                    <select class="leviosa-perm-select" data-field="fileAccessPolicy">
-                        ${FILE_POLICY_OPTIONS.map(o => `<option value="${o.value}" ${settings.fileAccessPolicy === o.value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
-                    </select>
-                </div>
-
-                <div class="leviosa-perm-row">
-                    <span style="color:#94a3b8;">外部网络请求策略 (Internet Access)</span>
-                    <select class="leviosa-perm-select" data-field="internetPolicy">
-                        ${INTERNET_POLICY_OPTIONS.map(o => `<option value="${o.value}" ${settings.internetPolicy === o.value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
-                    </select>
-                </div>
-            </div>
-
-            <!-- Section 3: Project-Level Permission Grants (项目专属权限规则) -->
-            <div class="leviosa-perm-section-box">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
-                    <div style="display:flex;align-items:center;gap:6px;">
-                        <span style="font-size:11.5px;font-weight:600;color:#e2e8f0;white-space:nowrap;">🔐 项目权限</span>
-                        <span style="font-size:10.5px;color:#64748b;white-space:nowrap;">共${allRules.length}条</span>
+        <div class="leviosa-perm-scroll" style="opacity:${activeTab === 'permissions' ? (enabled ? '1' : '0.8') : '1'};">
+            ${activeTab === 'permissions' ? `
+                ${isEmbeddedCard ? `
+                <!-- Section 1: Execution Permissions (仅设置面板展示，快捷面板由对话底栏预设接管) -->
+                <div class="leviosa-perm-section-box">
+                    <div style="display:flex;align-items:center;justify-content:space-between;">
+                        <span style="font-size:11.5px;font-weight:600;color:#e2e8f0;">⚡ 执行权限 (Execution Permissions)</span>
+                        <span style="font-size:10.5px;color:#64748b;">终端命令与沙盒</span>
                     </div>
-                    <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
-                        ${rejectedMergeDirs.length > 0 ? `
-                        <button type="button" class="leviosa-perm-muted-icon-btn" data-action="manage-rejected-merges" title="已屏蔽 ${rejectedMergeDirs.length} 个合并父目录（点击查看或恢复）" aria-label="查看或恢复已屏蔽父目录">
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                <circle cx="12" cy="12" r="9"></circle>
-                                <line x1="5.7" y1="5.7" x2="18.3" y2="18.3"></line>
-                            </svg>
-                        </button>
-                        ` : ''}
-                        <button type="button" class="leviosa-perm-muted-icon-btn" data-action="detect-merge-grants" title="合并同类型规则的公共父路径" aria-label="合并路径">
-                            <span style="font-size:12px;line-height:1;pointer-events:none;">🪄</span>
-                        </button>
+
+                    <div class="leviosa-perm-row">
+                        <span style="color:#94a3b8;">终端命令自动执行 (Terminal Auto-Execution)</span>
+                        <select class="leviosa-perm-select" data-field="autoExecutionPolicy">
+                            ${AUTO_EXEC_OPTIONS.map(o => `<option value="${o.value}" ${settings.autoExecutionPolicy === o.value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
+                        </select>
+                    </div>
+
+                    <div class="leviosa-perm-row">
+                        <span style="color:#94a3b8;">启用终端沙盒隔离 (Terminal Sandbox)</span>
+                        <input type="checkbox" data-field="sandboxMode" ${settings.sandboxMode !== false ? 'checked' : ''} style="cursor:pointer;accent-color:#10b981;width:14px;height:14px;" />
+                    </div>
+                </div>
+                ` : ''}
+
+                <!-- Section 2: File & Network Permissions (文件与网络权限) -->
+                <div class="leviosa-perm-section-box">
+                    <div style="display:flex;align-items:center;justify-content:space-between;">
+                        <span style="font-size:11.5px;font-weight:600;color:#e2e8f0;">📂 文件与网络权限 (File &amp; Network Access)</span>
+                        <span style="font-size:10.5px;color:#64748b;">跨工作区读写与外部 URL</span>
+                    </div>
+
+                    <div class="leviosa-perm-row">
+                        <span style="color:#94a3b8;">跨目录文件读写 (Non-Workspace File Access)</span>
+                        <select class="leviosa-perm-select" data-field="fileAccessPolicy">
+                            ${FILE_POLICY_OPTIONS.map(o => `<option value="${o.value}" ${settings.fileAccessPolicy === o.value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
+                        </select>
+                    </div>
+
+                    <div class="leviosa-perm-row">
+                        <span style="color:#94a3b8;">外部网络请求策略 (Internet Access)</span>
+                        <select class="leviosa-perm-select" data-field="internetPolicy">
+                            ${INTERNET_POLICY_OPTIONS.map(o => `<option value="${o.value}" ${settings.internetPolicy === o.value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
+                        </select>
                     </div>
                 </div>
 
-                <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
-                    <select class="leviosa-perm-select" data-grant-mode style="width:46px;padding:4px 5px;font-weight:700;text-align:center;${getModePillCss('allow')}" title="允许(✓) / 拒绝(×)">
-                        <option value="allow">✓</option>
-                        <option value="deny">×</option>
-                    </select>
-                    <select class="leviosa-perm-select" data-grant-cat style="width:86px;padding:4px 6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
-                        ${GRANT_CATEGORIES.map(c => `<option value="${c.value}">${escapeHtml(c.label)}</option>`).join('')}
-                    </select>
-                    <input type="text" class="leviosa-perm-input" data-grant-input="pattern" placeholder="${escapeHtml(defaultCat.placeholder)}" style="flex:1;min-width:110px;" />
-                    <button type="button" data-action="add-grant" style="padding:4px 10px;border-radius:7px;background:#2563eb;color:#fff;border:none;font-size:11.5px;font-weight:500;cursor:pointer;white-space:nowrap;">
-                        + 添加
-                    </button>
-                </div>
-
-                <!-- Inline Secondary Confirmation / Rejected Merge Dirs Box -->
-                <div data-merge-preview-box style="display:none;flex-direction:column;gap:7px;padding:9px 10px;border-radius:8px;background:rgba(16,185,129,0.07);border:1px solid rgba(16,185,129,0.28);"></div>
-
-                <div style="display:flex;flex-direction:column;gap:4px;max-height:${isEmbeddedCard ? '260px' : '185px'};overflow-y:auto;">
-                    ${allRules.length === 0 ? `
-                        <div style="padding:8px;text-align:center;color:#64748b;font-size:11px;">
-                            暂无项目专属权限规则（可在上方选择类型并输入路径或命令添加）
+                <!-- Section 3: Project-Level Permission Grants (项目专属权限规则) -->
+                <div class="leviosa-perm-section-box">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                        <div style="display:flex;align-items:center;gap:6px;">
+                            <span style="font-size:11.5px;font-weight:600;color:#e2e8f0;white-space:nowrap;">🔐 项目权限</span>
+                            <span style="font-size:10.5px;color:#64748b;white-space:nowrap;">共${allRules.length}条</span>
                         </div>
-                    ` : allRules.map((item, idx) => {
-                        const unwrapped = unwrapGrantRule(item.rule);
-                        const pillCss = getModePillCss(item.mode);
-                        const sym = getModeSymbol(item.mode);
-                        return `
-                        <div class="leviosa-perm-grant-chip" data-grant-chip-idx="${idx}" data-rule="${escapeHtml(item.rule)}" data-mode="${escapeHtml(item.mode)}">
-                            <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
-                                <button type="button" class="leviosa-perm-action-pill" data-action="toggle-grant-mode" data-idx="${idx}" title="点击切换允许(✓) / 拒绝(×)" style="cursor:pointer;${pillCss}">
-                                    ${sym} ${escapeHtml(unwrapped.shortAction)}
-                                </button>
-                                <span class="leviosa-perm-grant-rule-text" data-action="edit-grant" data-idx="${idx}" title="点击直接编辑路径: ${escapeHtml(unwrapped.bareTarget)}">${escapeHtml(unwrapped.bareTarget)}</span>
+                        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                            ${rejectedMergeDirs.length > 0 ? `
+                            <button type="button" class="leviosa-perm-muted-icon-btn" data-action="manage-rejected-merges" title="已屏蔽 ${rejectedMergeDirs.length} 个合并父目录（点击查看或恢复）" aria-label="查看或恢复已屏蔽父目录">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <circle cx="12" cy="12" r="9"></circle>
+                                    <line x1="5.7" y1="5.7" x2="18.3" y2="18.3"></line>
+                                </svg>
+                            </button>
+                            ` : ''}
+                            <button type="button" class="leviosa-perm-muted-icon-btn" data-action="detect-merge-grants" title="合并同类型规则的公共父路径" aria-label="合并路径">
+                                <span style="font-size:12px;line-height:1;pointer-events:none;">🪄</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+                        <select class="leviosa-perm-select" data-grant-mode style="width:46px;padding:4px 5px;font-weight:700;text-align:center;${getModePillCss('allow')}" title="允许(✓) / 拒绝(×)">
+                            <option value="allow">✓</option>
+                            <option value="deny">×</option>
+                        </select>
+                        <select class="leviosa-perm-select" data-grant-cat style="width:86px;padding:4px 6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
+                            ${GRANT_CATEGORIES.map(c => `<option value="${c.value}">${escapeHtml(c.label)}</option>`).join('')}
+                        </select>
+                        <input type="text" class="leviosa-perm-input" data-grant-input="pattern" placeholder="${escapeHtml(defaultCat.placeholder)}" style="flex:1;min-width:110px;" />
+                        <button type="button" data-action="add-grant" style="padding:4px 10px;border-radius:7px;background:#2563eb;color:#fff;border:none;font-size:11.5px;font-weight:500;cursor:pointer;white-space:nowrap;">
+                            + 添加
+                        </button>
+                    </div>
+
+                    <!-- Inline Secondary Confirmation / Rejected Merge Dirs Box -->
+                    <div data-merge-preview-box style="display:none;flex-direction:column;gap:7px;padding:9px 10px;border-radius:8px;background:rgba(16,185,129,0.07);border:1px solid rgba(16,185,129,0.28);"></div>
+
+                    <div style="display:flex;flex-direction:column;gap:4px;max-height:${isEmbeddedCard ? '260px' : '185px'};overflow-y:auto;">
+                        ${allRules.length === 0 ? `
+                            <div style="padding:8px;text-align:center;color:#64748b;font-size:11px;">
+                                暂无项目专属权限规则（可在上方选择类型并输入路径或命令添加）
                             </div>
-                            <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
-                                <button type="button" class="leviosa-perm-icon-btn" data-action="edit-grant" data-idx="${idx}" title="编辑此规则">✎</button>
-                                <button type="button" class="leviosa-perm-icon-btn" data-action="remove-grant" data-idx="${idx}" style="font-size:14px;" title="移除此规则">×</button>
+                        ` : allRules.map((item, idx) => {
+                            const unwrapped = unwrapGrantRule(item.rule);
+                            const pillCss = getModePillCss(item.mode);
+                            const sym = getModeSymbol(item.mode);
+                            return `
+                            <div class="leviosa-perm-grant-chip" data-grant-chip-idx="${idx}" data-rule="${escapeHtml(item.rule)}" data-mode="${escapeHtml(item.mode)}">
+                                <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
+                                    <button type="button" class="leviosa-perm-action-pill" data-action="toggle-grant-mode" data-idx="${idx}" title="点击切换允许(✓) / 拒绝(×)" style="cursor:pointer;${pillCss}">
+                                        ${sym} ${escapeHtml(unwrapped.shortAction)}
+                                    </button>
+                                    <span class="leviosa-perm-grant-rule-text" data-action="edit-grant" data-idx="${idx}" title="点击直接编辑路径: ${escapeHtml(unwrapped.bareTarget)}">${escapeHtml(unwrapped.bareTarget)}</span>
+                                </div>
+                                <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
+                                    <button type="button" class="leviosa-perm-icon-btn" data-action="edit-grant" data-idx="${idx}" title="编辑此规则">✎</button>
+                                    <button type="button" class="leviosa-perm-icon-btn" data-action="remove-grant" data-idx="${idx}" style="font-size:14px;" title="移除此规则">×</button>
+                                </div>
+                            </div>
+                            `;
+                        }).join('')}
+                    </div>
+                </div>
+            ` : `
+                <!-- Tab 2: Per-Project MCP Isolation -->
+                <div class="leviosa-mcp-banner">
+                    🔒 <strong>零文件隔离</strong>：通过动态注入 <code style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#7dd3fc;">mcp(server/*)</code> 放行/拒绝规则实现多目录项目与并发子代理隔离；子代理私有 MCP 默认关闭，开启时自动放行免审批弹窗。
+                </div>
+
+                <div class="leviosa-mcp-list" style="max-height:${isEmbeddedCard ? '340px' : '270px'};overflow-y:auto;">
+                    ${mcpInventory.rows.length === 0 ? `
+                        <div style="padding:16px 10px;text-align:center;color:#64748b;font-size:11.5px;">
+                            暂未发现已配置的 MCP 服务（可点击右上角 ↻ 刷新实时状态）
+                        </div>
+                    ` : mcpInventory.rows.map(row => {
+                        const dotVis = getLiveMcpStatusVisual(row);
+                        const truncErr = truncateMcpError(row.error);
+                        const isSubagent = row.scope === 'subagent';
+                        const subagentBadgeLabel = row.agentName && row.agentName !== row.serverName
+                            ? `🤖 ${row.agentName}`
+                            : '🤖 子代理按需';
+                        const subagentHintText = isSubagent
+                            ? (row.enabled
+                                ? `已自动放行 mcp(${row.serverName}/*) · 按需拉起`
+                                : `已拦截 mcp(${row.serverName}/*) · ${row.defaultEnabled ? '项目关闭' : '默认关闭'}`)
+                            : '';
+                        const toggleTitle = row.enabled
+                            ? (isSubagent ? `当前项目已自动放行 mcp(${row.serverName}/*)（点击隔离拦截）` : '当前项目已启用此 MCP（点击隔离禁用）')
+                            : (isSubagent ? `当前项目已拦截 mcp(${row.serverName}/*)（点击开启并自动放行）` : '当前项目已隔离此 MCP（点击启用）');
+                        return `
+                        <div class="leviosa-mcp-row" data-mcp-row="${escapeHtml(row.serverName)}" data-scope="${escapeHtml(row.scope)}" data-enabled="${row.enabled ? 'true' : 'false'}">
+                            <div style="display:flex;align-items:flex-start;gap:8px;min-width:0;flex:1;">
+                                <span class="leviosa-mcp-dot" style="margin-top:4px;background:${dotVis.color};box-shadow:${dotVis.shadow};" title="${escapeHtml(dotVis.title)}"></span>
+                                <div style="display:flex;flex-direction:column;gap:3px;min-width:0;flex:1;">
+                                    <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0;">
+                                        <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;font-weight:600;color:${row.enabled ? '#f1f5f9' : '#94a3b8'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px;" title="${escapeHtml(row.serverName)}">${escapeHtml(row.serverName)}</span>
+                                        ${isSubagent ? `<span class="leviosa-mcp-subagent-tag" title="子代理私有 MCP (${escapeHtml(row.agentName || row.serverName)})：开启自动放行，关闭自动拦截">${escapeHtml(subagentBadgeLabel)}</span>` : ''}
+                                        ${row.toolCount > 0 ? `<span class="leviosa-mcp-tag">${row.toolCount} tools</span>` : ''}
+                                        ${row.pluginName ? `<span class="leviosa-mcp-tag" title="插件: ${escapeHtml(row.pluginName)}">插件: ${escapeHtml(row.pluginName)}</span>` : ''}
+                                        ${row.hasOverride ? `
+                                            <span class="leviosa-mcp-override-tag" title="当前项目已覆盖全局默认策略">项目覆盖</span>
+                                            <button type="button" class="leviosa-mcp-reset-btn" data-action="reset-mcp-override" data-server="${escapeHtml(row.serverName)}" title="恢复继承全局默认策略" aria-label="恢复继承全局默认策略">↺</button>
+                                        ` : ''}
+                                    </div>
+                                    ${truncErr ? `
+                                        <div style="font-size:10px;color:#fca5a5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(row.error)}">${escapeHtml(truncErr)}</div>
+                                    ` : (subagentHintText ? `
+                                        <div class="leviosa-mcp-subagent-hint" title="${escapeHtml(subagentHintText)}">${escapeHtml(subagentHintText)}</div>
+                                    ` : '')}
+                                </div>
+                            </div>
+                            <div style="display:flex;align-items:center;gap:7px;flex-shrink:0;">
+                                <button type="button" class="leviosa-mcp-default-pill" data-action="toggle-mcp-default" data-server="${escapeHtml(row.serverName)}" data-default-enabled="${row.defaultEnabled ? 'true' : 'false'}" title="${row.defaultEnabled ? '全局默认常驻：所有未覆盖的项目默认启用（点击切换为默认按需隔离）' : '全局默认按需：所有未覆盖的项目默认隔离禁用（点击切换为默认常驻）'}">
+                                    ${row.defaultEnabled ? '📌 默认常驻' : '⚡ 默认按需'}
+                                </button>
+                                <button type="button" class="leviosa-perm-toggle" data-action="toggle-project-mcp" data-server="${escapeHtml(row.serverName)}" data-checked="${row.enabled ? 'true' : 'false'}" title="${escapeHtml(toggleTitle)}" aria-label="Toggle MCP server ${escapeHtml(row.serverName)} for project">
+                                    <span class="leviosa-perm-toggle-knob"></span>
+                                </button>
                             </div>
                         </div>
                         `;
                     }).join('')}
                 </div>
-            </div>
+            `}
 
             <!-- Transient Status Msg (hidden when empty) -->
             <div data-status-msg style="font-size:10.5px;color:#10b981;text-align:right;line-height:1.3;"></div>
@@ -2768,6 +3496,51 @@ function bindPermissionControlEvents(containerEl, projConfig, isEmbeddedCard, al
         }
     };
 
+    const syncOtherSurfaceAfterUpdate = (updatedProj) => {
+        if (isEmbeddedCard && popoverEl && isPopoverOpen) {
+            const activeUiProj = resolveCurrentUiProject() || updatedProj;
+            renderPermissionConfigControls(popoverEl, activeUiProj, false);
+        } else if (!isEmbeddedCard) {
+            const settingsCard = document.getElementById('leviosa-project-settings-perm-card');
+            if (settingsCard) {
+                const settingsProjId = settingsCard.getAttribute('data-rendered-project-id');
+                const targetSettingsProj = (settingsProjId && projectPermissionsMap.get(settingsProjId)) ||
+                    (settingsProjId === updatedProj?.id ? updatedProj : null);
+                if (targetSettingsProj) {
+                    settingsCard.setAttribute('data-rendered-sig', buildSettingsCardSig(targetSettingsProj));
+                    renderPermissionConfigControls(settingsCard, targetSettingsProj, true);
+                }
+            }
+        }
+    };
+
+    const refreshUiAfterMcpChange = (updatedProj, customSuccessMsg = '') => {
+        const latestProj = (updatedProj && projectPermissionsMap.get(updatedProj.id)) ||
+            updatedProj ||
+            projectPermissionsMap.get(projConfig.id) ||
+            projConfig;
+
+        scanAndAutoApproveWaitingSteps();
+        const topbarBtn = document.getElementById('leviosa-topbar-project-perm-btn');
+        if (topbarBtn) updateTopbarButtonDisplay(topbarBtn, resolveCurrentUiProject());
+
+        if (isEmbeddedCard) {
+            containerEl.setAttribute('data-rendered-sig', buildSettingsCardSig(latestProj));
+        }
+        renderPermissionConfigControls(containerEl, latestProj, isEmbeddedCard);
+        if (customSuccessMsg) {
+            const refreshedStatus = containerEl.querySelector('[data-status-msg]');
+            if (refreshedStatus) {
+                refreshedStatus.textContent = customSuccessMsg;
+                if (refreshedStatus._clearTimer) clearTimeout(refreshedStatus._clearTimer);
+                refreshedStatus._clearTimer = setTimeout(() => {
+                    if (refreshedStatus.isConnected) refreshedStatus.textContent = '';
+                }, 3000);
+            }
+        }
+        syncOtherSurfaceAfterUpdate(latestProj);
+    };
+
     const persistAndRefresh = async (nextPayload, customSuccessMsg = '') => {
         flashStatus('正在保存...');
         const res = await saveProjectToWorker({
@@ -2784,6 +3557,9 @@ function bindPermissionControlEvents(containerEl, projConfig, isEmbeddedCard, al
             const topbarBtn = document.getElementById('leviosa-topbar-project-perm-btn');
             if (topbarBtn) updateTopbarButtonDisplay(topbarBtn, resolveCurrentUiProject());
 
+            if (isEmbeddedCard) {
+                containerEl.setAttribute('data-rendered-sig', buildSettingsCardSig(updated));
+            }
             renderPermissionConfigControls(containerEl, updated, isEmbeddedCard);
             if (customSuccessMsg) {
                 const refreshedStatus = containerEl.querySelector('[data-status-msg]');
@@ -2795,21 +3571,7 @@ function bindPermissionControlEvents(containerEl, projConfig, isEmbeddedCard, al
                 }
             }
 
-            if (isEmbeddedCard && popoverEl && isPopoverOpen) {
-                renderPermissionConfigControls(popoverEl, updated, false);
-            } else if (!isEmbeddedCard) {
-                const settingsCard = document.getElementById('leviosa-project-settings-perm-card');
-                if (settingsCard && settingsCard.getAttribute('data-rendered-project-id') === updated.id) {
-                    settingsCard.setAttribute('data-rendered-sig', JSON.stringify({
-                        id: updated.id,
-                        enabled: Boolean(updated.enabled),
-                        settings: updated.settings || {},
-                        grants: updated.permissionGrants || {},
-                        rejectedMergeDirs: updated.rejectedMergeDirs || []
-                    }));
-                    renderPermissionConfigControls(settingsCard, updated, true);
-                }
-            }
+            syncOtherSurfaceAfterUpdate(updated);
             return updated;
         } else {
             const errMsg = res?.error || '保存失败';
@@ -2819,6 +3581,40 @@ function bindPermissionControlEvents(containerEl, projConfig, isEmbeddedCard, al
         }
     };
 
+    // Segmented Tab Switching
+    containerEl.querySelectorAll('.leviosa-perm-tab[data-tab]').forEach(tabBtn => {
+        tabBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const nextTab = tabBtn.getAttribute('data-tab') === 'mcp' ? 'mcp' : 'permissions';
+            const liveProj = projectPermissionsMap.get(projConfig.id) || projConfig;
+            if (isEmbeddedCard) {
+                settingsCardActiveTab = nextTab;
+                containerEl.setAttribute('data-rendered-sig', buildSettingsCardSig(liveProj));
+            } else {
+                popoverActiveTab = nextTab;
+            }
+            renderPermissionConfigControls(containerEl, liveProj, isEmbeddedCard);
+            if (nextTab === 'mcp') {
+                fetchLiveMcpServerStates(false).then((states) => {
+                    if (!states || !containerEl.isConnected) return;
+                    const currTab = isEmbeddedCard ? settingsCardActiveTab : popoverActiveTab;
+                    if (currTab !== 'mcp') return;
+                    const isBusy = Boolean(
+                        containerEl.querySelector('[data-editing="true"]') ||
+                        containerEl.querySelector('[data-merge-preview-open="true"]')
+                    );
+                    if (!isBusy) {
+                        const refreshedProj = projectPermissionsMap.get(projConfig.id) || projConfig;
+                        if (isEmbeddedCard) {
+                            containerEl.setAttribute('data-rendered-sig', buildSettingsCardSig(refreshedProj));
+                        }
+                        renderPermissionConfigControls(containerEl, refreshedProj, isEmbeddedCard);
+                    }
+                });
+            }
+        });
+    });
+
     // Close button
     const closeBtn = containerEl.querySelector('[data-action="close-popover"]');
     if (closeBtn) {
@@ -2827,6 +3623,103 @@ function bindPermissionControlEvents(containerEl, projConfig, isEmbeddedCard, al
             hidePermissionPopover();
         });
     }
+
+    // Refresh Live MCP States button
+    const refreshMcpBtn = containerEl.querySelector('[data-action="refresh-mcp-states"]');
+    if (refreshMcpBtn) {
+        refreshMcpBtn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            flashStatus('正在刷新实时 MCP 状态...');
+            await fetchLiveMcpServerStates(true);
+            refreshUiAfterMcpChange(projectPermissionsMap.get(projConfig.id) || projConfig, '✓ 已刷新实时 MCP 状态');
+        });
+    }
+
+    // Toggle Global Default Policy Pill (📌 默认常驻 <-> ⚡ 默认按需)
+    containerEl.querySelectorAll('[data-action="toggle-mcp-default"]').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const serverName = btn.getAttribute('data-server');
+            if (!serverName) return;
+            const liveProj = projectPermissionsMap.get(projConfig.id) || projConfig;
+            const currDefault = liveProj?.mcpState?.servers?.[serverName]?.defaultEnabled ??
+                mcpPolicyState.serverPolicies?.[serverName]?.defaultEnabled ??
+                true;
+            const nextDefault = !currDefault;
+            flashStatus('正在保存全局默认策略...');
+            const res = await saveMcpPolicyToWorker({
+                projectId: liveProj.id,
+                projectName: liveProj.name,
+                serverName,
+                defaultEnabled: nextDefault
+            });
+            if (res && res.success) {
+                refreshUiAfterMcpChange(
+                    res.project || projectPermissionsMap.get(liveProj.id) || liveProj,
+                    nextDefault ? `✓ ${serverName} 已设为全局默认常驻` : `✓ ${serverName} 已设为全局默认按需隔离`
+                );
+            } else {
+                flashStatus(`保存失败: ${res?.error || 'Worker 请求错误'}`);
+            }
+        });
+    });
+
+    // Toggle Current Project MCP Enable/Disable Switch
+    containerEl.querySelectorAll('[data-action="toggle-project-mcp"]').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const serverName = btn.getAttribute('data-server');
+            if (!serverName) return;
+            const liveProj = projectPermissionsMap.get(projConfig.id) || projConfig;
+            const srvInfo = liveProj?.mcpState?.servers?.[serverName] || null;
+            const isSubagent = (srvInfo?.scope || mcpPolicyState.serverMeta?.[serverName]?.scope) === 'subagent';
+            const currEnabled = srvInfo?.enabled ??
+                (mcpPolicyState.serverPolicies?.[serverName]?.defaultEnabled !== false);
+            const nextEnabled = !currEnabled;
+            flashStatus('正在更新项目 MCP 隔离策略...');
+            const res = await saveMcpPolicyToWorker({
+                projectId: liveProj.id,
+                projectName: liveProj.name,
+                serverName,
+                projectEnabled: nextEnabled
+            });
+            if (res && res.success) {
+                refreshUiAfterMcpChange(
+                    res.project || projectPermissionsMap.get(liveProj.id) || liveProj,
+                    nextEnabled
+                        ? (isSubagent ? `✓ 已在当前项目开启并自动放行 ${serverName}` : `✓ 已在当前项目启用 ${serverName}`)
+                        : `✓ 已在当前项目隔离 ${serverName}`
+                );
+            } else {
+                flashStatus(`保存失败: ${res?.error || 'Worker 请求错误'}`);
+            }
+        });
+    });
+
+    // Reset Project MCP Override (Clear override & inherit global default)
+    containerEl.querySelectorAll('[data-action="reset-mcp-override"]').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const serverName = btn.getAttribute('data-server');
+            if (!serverName) return;
+            const liveProj = projectPermissionsMap.get(projConfig.id) || projConfig;
+            flashStatus('正在恢复默认继承...');
+            const res = await saveMcpPolicyToWorker({
+                projectId: liveProj.id,
+                projectName: liveProj.name,
+                serverName,
+                clearOverride: true
+            });
+            if (res && res.success) {
+                refreshUiAfterMcpChange(
+                    res.project || projectPermissionsMap.get(liveProj.id) || liveProj,
+                    `✓ ${serverName} 已恢复继承全局默认`
+                );
+            } else {
+                flashStatus(`恢复失败: ${res?.error || 'Worker 请求错误'}`);
+            }
+        });
+    });
 
     // Toggle enabled switch
     const toggleBtn = containerEl.querySelector('[data-action="toggle-enabled"]');
@@ -3305,22 +4198,27 @@ async function togglePermissionPopover(anchorEl) {
     activeAnchorEl = anchorEl;
     isPopoverOpen = true;
 
+    const refreshPopoverIfOpen = () => {
+        if (isPopoverOpen && popoverEl) {
+            const isEditingOrBusy = Boolean(
+                popoverEl.querySelector('[data-editing="true"]') ||
+                popoverEl.querySelector('[data-merge-preview-open="true"]') ||
+                (document.activeElement && popoverEl.contains(document.activeElement))
+            );
+            if (!isEditingOrBusy) {
+                const refreshed = resolveCurrentUiProject();
+                if (refreshed) renderPermissionConfigControls(popoverEl, refreshed, false);
+            }
+        }
+    };
+
     if (projectPermissionsMap.size === 0) {
         await loadAllProjectsFromWorker();
+        fetchLiveMcpServerStates().then(refreshPopoverIfOpen);
     } else {
-        loadAllProjectsFromWorker().then(() => {
-            if (isPopoverOpen && popoverEl) {
-                const isEditingOrBusy = Boolean(
-                    popoverEl.querySelector('[data-editing="true"]') ||
-                    popoverEl.querySelector('[data-merge-preview-open="true"]') ||
-                    (document.activeElement && popoverEl.contains(document.activeElement))
-                );
-                if (!isEditingOrBusy) {
-                    const refreshed = resolveCurrentUiProject();
-                    if (refreshed) renderPermissionConfigControls(popoverEl, refreshed, false);
-                }
-            }
-        });
+        loadAllProjectsFromWorker()
+            .then(() => fetchLiveMcpServerStates())
+            .then(refreshPopoverIfOpen);
     }
 
     const projConfig = resolveCurrentUiProject();
@@ -3345,26 +4243,47 @@ function hidePermissionPopover() {
  * so we can inject the Project Permissions card directly above Skills
  */
 function findSkillsSectionAnchor() {
-    const headings = Array.from(document.querySelectorAll('h3, h2, h4, [class*="font-medium"], [class*="text-sm"]'));
-    for (const h of headings) {
-        if (h.children.length > 0) continue;
-        const text = (h.textContent || '').trim();
-        if (text === 'Skills' || text.startsWith('Skills (') || text.startsWith('Skills\n')) {
-            const sec = h.closest('.space-y-2, .space-y-6, .border');
-            if (sec && sec.parentElement) {
-                return { container: sec.parentElement, beforeNode: sec };
+    const custView = document.querySelector('[data-testid="workspace-customizations-view"]');
+    const deleteProjectBtn = document.querySelector('[data-testid="delete-project-button"]');
+    const activeScreenStr = String(getAgRuntime()?.store?.getState?.()?.settingsScreen?.activeScreen || '');
+    const isProjectSettingsScreen = Boolean(
+        custView ||
+        deleteProjectBtn ||
+        activeScreenStr === 'Project' ||
+        activeScreenStr.startsWith('Project ')
+    );
+    if (!isProjectSettingsScreen) return null;
+
+    const isExcludedProjectSettingsTarget = (el) => {
+        if (!el) return true;
+        if (el.closest('[role="tablist"], [role="tab"], [data-testid="conversation-view"], #leviosa-project-perm-popover, #leviosa-project-settings-perm-wrapper, #plugin-detail-tabpanel, [data-testid="plugin-detail-footer"]')) {
+            return true;
+        }
+        if (el.matches?.('[role="dialog"], .agy-dialog, [aria-modal="true"]')) {
+            return true;
+        }
+        if (el.parentElement?.classList?.contains('fixed') && el.parentElement?.classList?.contains('inset-0')) {
+            return true;
+        }
+        const dlg = el.closest('[role="dialog"], .agy-dialog, [aria-modal="true"]');
+        if (dlg) {
+            if (
+                dlg.querySelector('#plugin-detail-tabpanel, [data-testid="plugin-detail-footer"], [aria-label="Plugin details"]') ||
+                !dlg.querySelector('[data-testid="delete-project-button"], [data-testid="workspace-customizations-view"]')
+            ) {
+                return true;
             }
         }
-    }
+        return false;
+    };
 
-    const custView = document.querySelector('[data-testid="workspace-customizations-view"]');
-    if (custView) {
+    if (custView && !isExcludedProjectSettingsTarget(custView)) {
         const skillsHeader = Array.from(custView.querySelectorAll('h3, h2, h4, span')).find(
             el => (el.textContent || '').trim() === 'Skills' || (el.textContent || '').trim().startsWith('Skills')
         );
-        if (skillsHeader) {
+        if (skillsHeader && !isExcludedProjectSettingsTarget(skillsHeader)) {
             const sec = skillsHeader.closest('.space-y-2') || skillsHeader.parentElement?.parentElement;
-            if (sec && sec.parentElement) {
+            if (sec && sec.parentElement && !isExcludedProjectSettingsTarget(sec)) {
                 return { container: sec.parentElement, beforeNode: sec };
             }
         }
@@ -3373,30 +4292,41 @@ function findSkillsSectionAnchor() {
         }
     }
 
+    const headings = Array.from(document.querySelectorAll('h3, h2, h4, [class*="font-medium"], [class*="text-sm"]'));
     for (const h of headings) {
-        if (h.children.length > 0) continue;
+        if (h.children.length > 0 || isExcludedProjectSettingsTarget(h)) continue;
         const text = (h.textContent || '').trim();
-        if (text === 'Customizations' || text.startsWith('Customizations (')) {
+        if (text === 'Skills' || text.startsWith('Skills (') || text.startsWith('Skills\n')) {
             const sec = h.closest('.space-y-2, .space-y-6, .border');
-            if (sec && sec.parentElement) {
+            if (sec && sec.parentElement && !isExcludedProjectSettingsTarget(sec)) {
                 return { container: sec.parentElement, beforeNode: sec };
             }
         }
     }
 
-    const deleteProjectBtn = document.querySelector('[data-testid="delete-project-button"]');
-    if (deleteProjectBtn) {
+    for (const h of headings) {
+        if (h.children.length > 0 || isExcludedProjectSettingsTarget(h)) continue;
+        const text = (h.textContent || '').trim();
+        if (text === 'Customizations' || text.startsWith('Customizations (')) {
+            const sec = h.closest('.space-y-2, .space-y-6, .border');
+            if (sec && sec.parentElement && !isExcludedProjectSettingsTarget(sec)) {
+                return { container: sec.parentElement, beforeNode: sec };
+            }
+        }
+    }
+
+    if (deleteProjectBtn && !isExcludedProjectSettingsTarget(deleteProjectBtn)) {
         let dangerSection = deleteProjectBtn.closest('.space-y-6, .flex-col.gap-8, .flex-col.gap-6');
         if (!dangerSection) {
             let curr = deleteProjectBtn.parentElement;
             for (let i = 0; i < 6 && curr; i++) {
-                if (curr.parentElement && curr.parentElement.children.length >= 2) {
+                if (curr.parentElement && curr.parentElement.children.length >= 2 && !isExcludedProjectSettingsTarget(curr)) {
                     dangerSection = curr;
                 }
                 curr = curr.parentElement;
             }
         }
-        if (dangerSection && dangerSection.parentElement) {
+        if (dangerSection && dangerSection.parentElement && !isExcludedProjectSettingsTarget(dangerSection)) {
             return { container: dangerSection.parentElement, beforeNode: dangerSection.parentElement.firstChild };
         }
     }
@@ -3411,7 +4341,11 @@ function maintainProjectSettingsCard() {
     ensureStylesInjected();
 
     const anchor = findSkillsSectionAnchor();
-    if (!anchor || !anchor.container) return;
+    if (!anchor || !anchor.container) {
+        const stale = document.getElementById('leviosa-project-settings-perm-wrapper');
+        if (stale) stale.remove();
+        return;
+    }
 
     const projConfig = resolveCurrentUiProject();
     if (!projConfig) return;
@@ -3425,7 +4359,7 @@ function maintainProjectSettingsCard() {
 
         const header = document.createElement('div');
         header.style.cssText = 'font-size:14px;font-weight:600;color:var(--foreground, #f8fafc);margin-bottom:8px;display:flex;align-items:center;gap:6px;';
-        header.innerHTML = `<span>🛡️ Project Permissions (项目文件与执行权限细粒度控制)</span>`;
+        header.innerHTML = `<span>🛡️ Project Permissions &amp; MCP (项目权限与 MCP 服务隔离)</span>`;
 
         const card = document.createElement('div');
         card.id = 'leviosa-project-settings-perm-card';
@@ -3440,13 +4374,7 @@ function maintainProjectSettingsCard() {
             anchor.container.appendChild(cardWrapper);
         }
 
-        const sig = JSON.stringify({
-            id: projConfig.id,
-            enabled: Boolean(projConfig.enabled),
-            settings: projConfig.settings || {},
-            grants: projConfig.permissionGrants || {},
-            rejectedMergeDirs: projConfig.rejectedMergeDirs || []
-        });
+        const sig = buildSettingsCardSig(projConfig);
         card.setAttribute('data-rendered-project-id', projConfig.id);
         card.setAttribute('data-rendered-sig', sig);
         renderPermissionConfigControls(card, projConfig, true);
@@ -3458,13 +4386,7 @@ function maintainProjectSettingsCard() {
         }
         const card = document.getElementById('leviosa-project-settings-perm-card');
         if (card) {
-            const sig = JSON.stringify({
-                id: projConfig.id,
-                enabled: Boolean(projConfig.enabled),
-                settings: projConfig.settings || {},
-                grants: projConfig.permissionGrants || {},
-                rejectedMergeDirs: projConfig.rejectedMergeDirs || []
-            });
+            const sig = buildSettingsCardSig(projConfig);
             const isEditingOrBusy = Boolean(
                 card.querySelector('[data-editing="true"]') ||
                 card.querySelector('[data-merge-preview-open="true"]') ||
@@ -3965,14 +4887,17 @@ function maintainPermissionPromptButtons() {
                             liveProj.permissionGrants = nextGrants;
                             showAutoApproveToast(liveProj.name, canonAction, cleanBareTarget);
 
-                            await saveProjectToWorker({
+                            const saveRes = await saveProjectToWorker({
                                 projectId: liveProj.id,
                                 projectName: liveProj.name,
                                 enabled: liveProj.enabled,
                                 settings: liveProj.settings,
                                 permissionGrants: nextGrants
                             });
-                            await syncProjectToNativePmService(liveProj);
+                            const refreshedLiveProj = (saveRes && saveRes.success && saveRes.project)
+                                ? saveRes.project
+                                : (projectPermissionsMap.get(liveProj.id) || liveProj);
+                            await syncProjectToNativePmService(refreshedLiveProj);
                             scanAndAutoApproveWaitingSteps();
 
                             const topbarBtn = document.getElementById('leviosa-topbar-project-perm-btn');
@@ -3980,13 +4905,14 @@ function maintainPermissionPromptButtons() {
 
                             if (popoverEl && isPopoverOpen) {
                                 const activeUiProj = resolveCurrentUiProject();
-                                if (activeUiProj && activeUiProj.id === liveProj.id) {
-                                    renderPermissionConfigControls(popoverEl, liveProj, false);
+                                if (activeUiProj && activeUiProj.id === refreshedLiveProj.id) {
+                                    renderPermissionConfigControls(popoverEl, refreshedLiveProj, false);
                                 }
                             }
                             const settingsCard = document.getElementById('leviosa-project-settings-perm-card');
-                            if (settingsCard && settingsCard.getAttribute('data-rendered-project-id') === liveProj.id) {
-                                renderPermissionConfigControls(settingsCard, liveProj, true);
+                            if (settingsCard && settingsCard.getAttribute('data-rendered-project-id') === refreshedLiveProj.id) {
+                                settingsCard.setAttribute('data-rendered-sig', buildSettingsCardSig(refreshedLiveProj));
+                                renderPermissionConfigControls(settingsCard, refreshedLiveProj, true);
                             }
                         }
                     }
@@ -4172,9 +5098,13 @@ function getScopedRejectedEntriesForGlobalSection(scopeKey, exactAction) {
 }
 
 export function maintainGlobalPermissionMergeControls() {
+    const settingsNav = document.querySelector('button[data-testid^="settings-nav-item-"]');
+    if (!settingsNav) return;
+
     ensureStylesInjected();
 
-    const nativeBtns = document.querySelectorAll('div.shrink-0 > button');
+    const settingsRoot = settingsNav.closest('[role="dialog"], div[style*="container-type: size"]') || document;
+    const nativeBtns = settingsRoot.querySelectorAll('div.shrink-0 > button');
     if (nativeBtns.length === 0) return;
 
     const processedHeaders = new Set();
@@ -4497,9 +5427,10 @@ export function initProjectPermissions() {
     maintainPermissionPromptButtons();
     maintainGlobalPermissionMergeControls();
 
-    // 1. Load project permission configs from Worker & unlock conversation-scoped permissions for chat footer
+    // 1. Load project permission configs from Worker, unlock conversation-scoped permissions, & sync live MCP inventory
     loadAllProjectsFromWorker().then(async () => {
         await unlockConversationScopedPermissions();
+        await fetchLiveMcpServerStates();
         maintainTopbarPermissionButton();
         maintainProjectSettingsCard();
         maintainPermissionPromptButtons();
@@ -4550,10 +5481,11 @@ export function initProjectPermissions() {
         }
     }, 600);
 
-    // 4. Periodically refresh worker config in case ~/.gemini/config/projects/*.json changed externally
+    // 4. Periodically refresh worker config & live MCP states in case ~/.gemini/config/projects/*.json or MCP states changed
     const workerSyncInterval = setInterval(() => {
-        loadAllProjectsFromWorker();
-    }, 15000);
+        if (typeof document !== 'undefined' && document.hidden) return;
+        loadAllProjectsFromWorker().then(() => fetchLiveMcpServerStates());
+    }, 60000);
 
     // 5. Global click/keydown listeners to close floating popover cleanly
     const onDocClick = (e) => {

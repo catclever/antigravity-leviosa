@@ -516,8 +516,15 @@ export function initBackground() {
     console.log("🎨 [Antigravity V4.5 反套娃+子代理侧栏适配版] 样式已注入！");
 
       // ============================================
-      // 动态获取本地随机背景图
+      // 动态获取本地随机背景图（优先从 sessionStorage 秒涂上一张图）
       // ============================================
+      try {
+          const cachedBgUrl = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('leviosa_last_bg_url') : null;
+          if (cachedBgUrl) {
+              document.documentElement.style.setProperty('--antigravity-bg', `url('${cachedBgUrl}')`);
+          }
+      } catch (e) {}
+
       if (CONFIG.wallpaperDirs && CONFIG.wallpaperDirs.length > 0) {
           const dirsParam = encodeURIComponent(JSON.stringify(CONFIG.wallpaperDirs));
           fetch(`http://127.0.0.1:9216/api/script/apps/com.google.antigravity/worker/random_bg_image?dirs=${dirsParam}`)
@@ -525,6 +532,17 @@ export function initBackground() {
               .then(data => {
                   if (data && data.success && data.image) {
                       document.documentElement.style.setProperty('--antigravity-bg', `url('${data.image}')`);
+                      try {
+                          if (typeof sessionStorage !== 'undefined') {
+                              sessionStorage.setItem('leviosa_last_bg_url', data.image);
+                          }
+                      } catch (e) {}
+                      try {
+                          if (typeof localStorage !== 'undefined') {
+                              localStorage.setItem('antigravity_custom_bg_url', data.image);
+                          }
+                      } catch (e) {}
+                      probeBgImage();
                       console.log("[Antigravity Mod] 随机本地背景图加载成功!");
                   }
               })
@@ -564,11 +582,13 @@ export function initBackground() {
       return false;
     }
 
-    let attempts = 0;
-    const interval = setInterval(() => {
-      if (extractAndSetThemeColor()) clearInterval(interval);
-      else if (++attempts > 50) clearInterval(interval);
-    }, 200);
+    if (!extractAndSetThemeColor()) {
+      let attempts = 0;
+      const interval = setInterval(() => {
+        if (extractAndSetThemeColor()) clearInterval(interval);
+        else if (++attempts > 50) clearInterval(interval);
+      }, 200);
+    }
 
     // ============================================
     // 5. 设置面板方案 B：取景框数学切片映射管理器 (1:1 视口同轴无缩放)
@@ -670,9 +690,17 @@ export function initBackground() {
         requestAnimationFrame(updateSettingsWindowSlice);
     }
 
-    // 监听 DOM 树挂载与卸载，实现纯粹的生命周期同步
+    // 监听 DOM 树挂载与卸载，实现纯粹的生命周期同步（rAF 节流）
+    let settingsRafId = null;
+    const scheduleSettingsSync = () => {
+        if (settingsRafId) return;
+        settingsRafId = requestAnimationFrame(() => {
+            settingsRafId = null;
+            syncSettingsBackground();
+        });
+    };
     const settingsObserver = new MutationObserver(() => {
-        syncSettingsBackground();
+        scheduleSettingsSync();
     });
     settingsObserver.observe(document.body || document.documentElement, {
         childList: true,
@@ -682,13 +710,19 @@ export function initBackground() {
     // 监听新建标签页/总览视图挂载，触发视口重新计算保证 fixed 背景图层瞬间满宽渲染
     // 机制说明：配合 CSS 的 transition: 0s，在 DOM 挂载时刻主动派发 resize 与 rAF，驱动 Chromium 强制对齐视口合成图层
     const newTabObserver = new MutationObserver((mutations) => {
+        let matched = false;
         for (const m of mutations) {
             for (const n of m.addedNodes) {
                 if (n.nodeType === 1 && (n.matches?.('[data-testid="side-panel-new-tab-view"]') || n.querySelector?.('[data-testid="side-panel-new-tab-view"]'))) {
-                    window.dispatchEvent(new Event('resize'));
-                    requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+                    matched = true;
+                    break;
                 }
             }
+            if (matched) break;
+        }
+        if (matched) {
+            window.dispatchEvent(new Event('resize'));
+            requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
         }
     });
     newTabObserver.observe(document.body || document.documentElement, {

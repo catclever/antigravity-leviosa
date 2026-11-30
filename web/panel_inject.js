@@ -13,6 +13,26 @@ function escapeAttr(val) {
         .replace(/>/g, '&gt;');
 }
 
+function parseTaskNumberAndSlug(taskId, explicitNum) {
+    const raw = String(taskId || '');
+    const noExt = raw.replace(/\.md$/i, '');
+    if (explicitNum) {
+        return { taskNumber: String(explicitNum).replace(/^#/, ''), displaySlug: noExt };
+    }
+    const trailingMatch = noExt.match(/^(.*?)[_-](\d+)$/);
+    if (trailingMatch) {
+        return { taskNumber: trailingMatch[2], displaySlug: trailingMatch[1] || noExt };
+    }
+    const leadingMatch = noExt.match(/^(\d+)[_-](.+)$/);
+    if (leadingMatch) {
+        return { taskNumber: leadingMatch[1], displaySlug: leadingMatch[2] };
+    }
+    if (/^\d+$/.test(noExt)) {
+        return { taskNumber: noExt, displaySlug: noExt };
+    }
+    return { taskNumber: null, displaySlug: noExt };
+}
+
 export function initPanelInject() {
     const API_BASE = 'http://127.0.0.1:9216/api/script/apps/com.google.antigravity/worker/pm_dashboard_api';
 
@@ -198,11 +218,28 @@ export function initPanelInject() {
 
     ensureStyles();
 
-    const observer = new MutationObserver(() => {
+    const tryInjectPmBtn = () => {
+        if (document.getElementById('leviosa-pm-btn')) return;
         const searchBtn = document.querySelector('[data-testid="sidebar-search-button"]');
-        if (searchBtn && !document.getElementById('leviosa-pm-btn')) {
+        if (searchBtn) {
             injectButton(searchBtn);
         }
+    };
+
+    tryInjectPmBtn();
+
+    let rafId = null;
+    const scheduleInject = () => {
+        if (document.getElementById('leviosa-pm-btn')) return;
+        if (rafId) return;
+        rafId = requestAnimationFrame(() => {
+            rafId = null;
+            tryInjectPmBtn();
+        });
+    };
+
+    const observer = new MutationObserver(() => {
+        scheduleInject();
     });
 
     observer.observe(document.body, { childList: true, subtree: true });
@@ -747,15 +784,21 @@ export function initPanelInject() {
                     }
                 }
 
+                const { taskNumber, displaySlug } = parseTaskNumberAndSlug(t.id, t.taskNumber);
+                const taskNumberHtml = taskNumber
+                    ? `<span class="text-foreground/95 font-bold shrink-0 tracking-tight">#${escapeAttr(taskNumber)}</span>`
+                    : '';
+
                 return `
                     <div onclick="window.leviosaOpenTask('${t.id}', '${safeFilePath}')"
                          class="${containerClass}"
                          style="${cardStyle}"
                          title="点击使用 Qled 查看/编辑此任务 (${prioLabel} 优先级)">
                         <div class="flex justify-between items-center gap-2 mb-2 min-w-0">
-                            <span class="text-[10px] font-mono text-muted-foreground bg-black/40 px-1.5 py-0.5 rounded truncate min-w-0 flex items-center gap-1.5" title="[${prioLabel} 优先级] ${t.id}">
+                            <span class="text-[10px] font-mono text-muted-foreground bg-black/40 px-1.5 py-0.5 rounded min-w-0 flex items-center gap-1.5 border border-white/5" title="[${prioLabel} 优先级] ${escapeAttr(t.id)}">
                                 <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: ${prioColor}; box-shadow: 0 0 6px ${prioColor};"></span>
-                                <span class="truncate">${t.id}</span>
+                                ${taskNumberHtml}
+                                <span class="truncate min-w-0 opacity-80">${escapeAttr(displaySlug)}</span>
                             </span>
                             <div class="flex items-center gap-1.5 shrink-0">
                                 <span class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 ${badgeColor}">${t.status}</span>

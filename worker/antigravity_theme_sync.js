@@ -1,11 +1,13 @@
+'use strict';
+
 const fs = require('fs');
 const path = require('path');
 const { findProjectDir } = require('./project_resolver');
 
-function findProjectSettings(projectName) {
+function findDirectProjectSettings(projectName) {
     if (!projectName || projectName === 'General') return null;
 
-    // 0. 直接检查常见工程目录（极速路径匹配，无需递归扫描）
+    // 0. 直接检查常见工程目录（极速 O(1) 路径匹配，无需递归扫描）
     const directCandidates = [
         path.join(process.env.HOME, 'Projects', projectName),
         path.join(process.env.HOME, '.gemini/Projects', projectName),
@@ -22,15 +24,26 @@ function findProjectSettings(projectName) {
         }
     }
 
+    return null;
+}
+
+function findProjectSettings(projectName, skipDirect = false) {
+    if (!projectName || projectName === 'General') return null;
+
+    if (!skipDirect) {
+        const directSettings = findDirectProjectSettings(projectName);
+        if (directSettings) return directSettings;
+    }
+
     let currentDir = findProjectDir(projectName);
-    
+
     // 1. 向上遍历查找
     while (currentDir && currentDir !== '/' && currentDir !== process.env.HOME) {
         const settingsPath = path.join(currentDir, '.vscode', 'settings.json');
         if (fs.existsSync(settingsPath)) return settingsPath;
         currentDir = path.dirname(currentDir);
     }
-    
+
     // 2. 如果包含 repoName（例如 "antigravity-leviosa/com.google.antigravity" 或 "catclever/agy-disciple"）
     if (projectName.includes('/')) {
         const candidates = [
@@ -88,6 +101,13 @@ function parseJSONWithComments(str) {
     return JSON.parse(cleaned);
 }
 
+function readThemeColorFromSettings(settingsPath) {
+    const fileContent = fs.readFileSync(settingsPath, 'utf-8');
+    const settings = parseJSONWithComments(fileContent);
+    const colors = settings['workbench.colorCustomizations'] || {};
+    return colors['titleBar.activeBackground'] || colors['editor.background'] || settings['peacock.color'] || null;
+}
+
 module.exports = async function(query) {
     const project = query.project;
 
@@ -110,16 +130,11 @@ module.exports = async function(query) {
             : [subProject];
 
         for (const candidateName of nameCandidates) {
-            // 1. 尝试从 .vscode/settings.json 解析主题色
-            const settingsPath = findProjectSettings(candidateName);
-            if (settingsPath) {
+            // 1. O(1) 直接路径匹配 .vscode/settings.json
+            const directSettingsPath = findDirectProjectSettings(candidateName);
+            if (directSettingsPath) {
                 try {
-                    const fileContent = fs.readFileSync(settingsPath, 'utf-8');
-                    const settings = parseJSONWithComments(fileContent);
-                    
-                    const colors = settings['workbench.colorCustomizations'] || {};
-                    const themeColor = colors['titleBar.activeBackground'] || colors['editor.background'] || settings['peacock.color'] || null;
-
+                    const themeColor = readThemeColorFromSettings(directSettingsPath);
                     if (themeColor) {
                         foundColor = themeColor;
                         break;
@@ -129,11 +144,25 @@ module.exports = async function(query) {
                 }
             }
 
-            // 2. 文本正则兜底（Fallback）：IRON_RULES.md / kb/knowledge.md
+            // 2. 文本正则兜底（IRON_RULES.md / kb/knowledge.md），优先于慢速 findProjectDir 扫描
             const fallbackColor = findFallbackThemeColor(candidateName);
             if (fallbackColor) {
                 foundColor = fallbackColor;
                 break;
+            }
+
+            // 3. 前两步均未命中时，再调用 findProjectDir / 父目录遍历
+            const settingsPath = findProjectSettings(candidateName, true);
+            if (settingsPath) {
+                try {
+                    const themeColor = readThemeColorFromSettings(settingsPath);
+                    if (themeColor) {
+                        foundColor = themeColor;
+                        break;
+                    }
+                } catch (e) {
+                    lastError = e.message;
+                }
             }
         }
 
@@ -141,18 +170,24 @@ module.exports = async function(query) {
     }
 
     if (!foundColor) {
-        return { 
-            error: 'Project settings or theme color not found', 
-            project, 
+        return {
+            error: 'Project settings or theme color not found',
+            project,
             details: lastError,
-            __taichi_ttl: 86400 
+            __taichi_ttl: 86400
         };
     }
 
-    return { 
-        success: true, 
-        project: project, 
+    return {
+        success: true,
+        project: project,
         color: foundColor,
         __taichi_ttl: 86400
     };
+};
+
+module.exports._internals = {
+    findDirectProjectSettings,
+    findProjectSettings,
+    findFallbackThemeColor
 };

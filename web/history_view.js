@@ -9,6 +9,8 @@ import { fetchThemeColor } from './api.js';
 
 const API_BASE = 'http://127.0.0.1:9216/api/script/apps/com.google.antigravity/worker/conversation_history_api';
 
+const DEFAULT_VISIBLE_COUNT = 5;
+
 let isOpen = false;
 let historyContainer = null;
 let currentFilter = 'all'; // 'all' | 'active' | 'archived'
@@ -16,6 +18,11 @@ let currentGroupBy = 'project'; // 'project' | 'none'
 let searchQuery = '';
 let collapsedProjects = new Set();
 let expandedArchivedProjects = new Set(); // 归档会话默认收起在分割线后
+let expandedMoreProjects = new Set(); // 非搜索态下超过 5 条的折叠区域默认收起，用户手动展开后记入此集合
+let searchCollapsedProjects = new Set(); // 搜索态下默认全部展开，用户手动折叠整组时记入此集合
+let searchCollapsedMoreProjects = new Set(); // 搜索态下超过 5 条默认展开，用户手动折叠时记入此集合
+let searchCollapsedArchivedProjects = new Set(); // 搜索态下匹配到的归档抽屉默认展开，用户手动折叠时记入此集合
+let lastHistoryData = null;
 let layoutRafId = null;
 
 // 项目真实主题色缓存 (仅保存来自 TaiChi / .vscode / Peacock 的真实主题色)
@@ -49,9 +56,17 @@ export function initHistoryView() {
     // 1. 初始化中央主视图容器 (Singleton on document.body)
     ensureHistoryContainer();
 
-    // 2. 持续监听 DOM 变化以注入侧边栏入口按钮 (遵循 dom-manipulation.md 规范)
+    // 2. 持续监听 DOM 变化以注入侧边栏入口按钮 (遵循 dom-manipulation.md 规范，rAF 节流)
+    let rafId = null;
+    const scheduleInject = () => {
+        if (rafId) return;
+        rafId = requestAnimationFrame(() => {
+            rafId = null;
+            injectSidebarButton();
+        });
+    };
     const observer = new MutationObserver(() => {
-        injectSidebarButton();
+        scheduleInject();
     });
     observer.observe(document.body, { childList: true, subtree: true });
 
@@ -68,7 +83,20 @@ export function initHistoryView() {
  * 优先级 2 (降级): 紧跟在 [data-testid="new-conversation-button"] / a[href="/"] 之后
  */
 function injectSidebarButton() {
+    const existingCustomBtn = document.getElementById('leviosa-history-button');
     const origHistoryBtn = document.querySelector('[data-testid="history-button"], a[href="/history"]');
+    if (
+        existingCustomBtn &&
+        existingCustomBtn.isConnected &&
+        (!origHistoryBtn || origHistoryBtn.style.display === 'none') &&
+        (
+            (origHistoryBtn && existingCustomBtn.previousElementSibling === origHistoryBtn) ||
+            (!origHistoryBtn && existingCustomBtn.previousElementSibling?.matches?.('[data-testid="new-conversation-button"], a[href="/"]'))
+        )
+    ) {
+        return;
+    }
+
     const newConvBtn = document.querySelector('[data-testid="new-conversation-button"], a[href="/"]');
 
     // 隐藏官方原始历史按钮，由 Leviosa 入口完全接管
@@ -323,8 +351,15 @@ function ensureHistoryContainer() {
     searchInput.addEventListener('input', (e) => {
         clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {
-            searchQuery = e.target.value.trim();
-            fetchAndRenderHistory();
+            const nextQuery = e.target.value.trim();
+            if (nextQuery !== searchQuery) {
+                searchQuery = nextQuery;
+                // 搜索词变化时重置搜索态手动折叠记录，确保命中的项目默认展开
+                searchCollapsedProjects.clear();
+                searchCollapsedMoreProjects.clear();
+                searchCollapsedArchivedProjects.clear();
+                fetchAndRenderHistory();
+            }
         }, 200);
     });
 
@@ -569,7 +604,6 @@ export function toggleHistoryView(forceState = null) {
 async function fetchAndRenderHistory() {
     if (!historyContainer) return;
     const listEl = historyContainer.querySelector('#leviosa-history-list');
-    const counterEl = historyContainer.querySelector('#leviosa-history-counter');
 
     try {
         const url = `${API_BASE}?action=list&nocache=1&filter=${encodeURIComponent(currentFilter)}&search=${encodeURIComponent(searchQuery)}&groupBy=${encodeURIComponent(currentGroupBy)}`;
@@ -581,226 +615,298 @@ async function fetchAndRenderHistory() {
             return;
         }
 
-        const totalActive = data.groups 
-            ? data.groups.reduce((sum, g) => sum + g.conversations.filter(c => !c.archived).length, 0)
-            : data.items.filter(c => !c.archived).length;
-        const displayTotal = currentFilter === 'archived' ? data.total : totalActive;
-        const totalSubagents = data.totalSubagents || 0;
-        const totalCold = data.totalColdArchived || 0;
-        counterEl.innerHTML = `Total: <strong class="text-foreground">${displayTotal}</strong> conversations${totalCold > 0 ? ` <span class="text-muted-foreground/80 font-normal">(+${totalCold} cold)</span>` : ''}${totalSubagents > 0 ? ` <span class="text-muted-foreground/80 font-normal">(+${totalSubagents} subagents)</span>` : ''} (${data.groups.length} projects)`;
+        lastHistoryData = data;
+        renderHistoryList(data);
+    } catch (err) {
+        listEl.innerHTML = `<div class="p-6 text-center text-sm text-destructive">请求异常: ${err.message}</div>`;
+    }
+}
 
-        if (data.total === 0) {
-            listEl.innerHTML = `
-                <div class="py-16 text-center flex flex-col items-center justify-center gap-2 text-muted-foreground select-none">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="opacity-40">
-                        <circle cx="12" cy="12" r="10"></circle>
-                        <path d="M8 12h8"></path>
-                    </svg>
-                    <span class="text-sm">No conversations found</span>
-                </div>
-            `;
-            return;
-        }
+/**
+ * 基于缓存/最新数据同步渲染列表 DOM 与绑定事件（折叠展开切换无网络闪烁）
+ */
+function renderHistoryList(data) {
+    if (!historyContainer || !data) return;
+    const listEl = historyContainer.querySelector('#leviosa-history-list');
+    const counterEl = historyContainer.querySelector('#leviosa-history-counter');
 
-        let html = '';
+    const totalActive = data.groups 
+        ? data.groups.reduce((sum, g) => sum + g.conversations.filter(c => !c.archived).length, 0)
+        : data.items.filter(c => !c.archived).length;
+    const displayTotal = currentFilter === 'archived' ? data.total : totalActive;
+    const totalSubagents = data.totalSubagents || 0;
+    const totalCold = data.totalColdArchived || 0;
+    counterEl.innerHTML = `Total: <strong class="text-foreground">${displayTotal}</strong> conversations${totalCold > 0 ? ` <span class="text-muted-foreground/80 font-normal">(+${totalCold} cold)</span>` : ''}${totalSubagents > 0 ? ` <span class="text-muted-foreground/80 font-normal">(+${totalSubagents} subagents)</span>` : ''} (${data.groups.length} projects)`;
 
-        if (currentGroupBy === 'project') {
-            // === 模式 1：按项目聚合折叠分组 ===
-            for (const group of data.groups) {
-                const isCollapsed = collapsedProjects.has(group.project);
-                const projectColor = getProjectColor(group.project);
-                const isArchivedExpanded = currentFilter === 'archived' || expandedArchivedProjects.has(group.project);
+    if (data.total === 0) {
+        listEl.innerHTML = `
+            <div class="py-16 text-center flex flex-col items-center justify-center gap-2 text-muted-foreground select-none">
+                <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="opacity-40">
+                    <circle cx="12" cy="12" r="10"></circle>
+                    <path d="M8 12h8"></path>
+                </svg>
+                <span class="text-sm">No conversations found</span>
+            </div>
+        `;
+        return;
+    }
 
-                const activeConvos = group.conversations.filter(c => !c.archived);
-                const archivedConvos = group.conversations.filter(c => c.archived);
-                const badgeCount = currentFilter === 'archived' ? archivedConvos.length : activeConvos.length;
+    const isSearching = searchQuery.length > 0;
+    let html = '';
 
-                const borderStyle = projectColor
-                    ? `border: 1.5px solid ${projectColor}aa !important; box-shadow: 0 0 12px ${projectColor}25, 0 4px 16px rgba(0, 0, 0, 0.2) !important;`
-                    : `border: 1px solid rgba(255, 255, 255, 0.08) !important; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15) !important;`;
+    if (currentGroupBy === 'project') {
+        // === 模式 1：按项目聚合折叠分组 ===
+        for (const group of data.groups) {
+            const isCollapsed = isSearching
+                ? searchCollapsedProjects.has(group.project)
+                : collapsedProjects.has(group.project);
+            const projectColor = getProjectColor(group.project);
 
-                html += `
-                    <div data-project-group="${escapeHtml(group.project)}" class="leviosa-project-group flex flex-col gap-1 w-full rounded-xl p-1.5 transition-all" style="${borderStyle}">
-                        <!-- 可折叠的项目头部 -->
-                        <div data-leviosa-project="${escapeHtml(group.project)}" class="flex items-center gap-2 px-2.5 py-1.5 text-sm text-foreground hover:bg-muted/70 cursor-pointer select-none rounded-lg transition-colors group/header">
-                            <!-- 经典自然文件夹图标 -->
-                            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor" class="shrink-0 text-amber-500/80">
-                                <path d="M170-180q-29.15,0-49.58-20.42T100-250V-707.69q0-29.15 21.58-50.73T172.31-780H391.92l80,80H787.69q26.85,0 46.31,17.35T856.54-640H447.38l-80-80H172.31q-5.39,0-8.85,3.46T160-707.69v455.38q0,4.23 2.12,6.92t5.58,4.62L261-552.31H927.31L830.46-229.69q-6.85,22.54-25.65,36.11T763.08-180H170Zm60.54-60H770.77l75.46-252.31H306L230.54-240Zm0,0L306-492.31L230.54-240ZM160-640v-67.69q0-5.39 0-8.85t0-3.46v80Z"></path>
-                            </svg>
+            const activeConvos = group.conversations.filter(c => !c.archived);
+            const archivedConvos = group.conversations.filter(c => c.archived);
+            const badgeCount = currentFilter === 'archived' ? archivedConvos.length : activeConvos.length;
 
-                            <!-- 项目名称 -->
-                            <span class="truncate flex-1 font-semibold text-sm">${escapeHtml(group.project)}</span>
+            // 主展示区：默认显示未归档活跃会话；若主动切换到 Archived 过滤视图，则主展示区显示已归档会话并同样适用 5 条折叠规则
+            const mainConvos = currentFilter === 'archived' ? archivedConvos : activeConvos;
+            const drawerArchivedConvos = currentFilter === 'archived' ? [] : archivedConvos;
 
-                            <!-- 会话计数 (仅统计未归档活跃会话) 及独立统计子代理数量 -->
-                            <div class="flex items-center gap-1.5 shrink-0">
-                                <span class="text-xs px-2 py-0.5 rounded-full bg-muted text-muted-foreground font-medium">${badgeCount}</span>
-                                ${group.subagentCount > 0 ? `
-                                    <span class="text-[11px] px-1.5 py-0.5 rounded-full bg-secondary/80 text-muted-foreground/80 font-normal" title="${group.subagentCount} background subagent tasks">
-                                        +${group.subagentCount} subagents
-                                    </span>
-                                ` : ''}
-                            </div>
-                        </div>
+            const visibleConvos = mainConvos.slice(0, DEFAULT_VISIBLE_COUNT);
+            const extraConvos = mainConvos.slice(DEFAULT_VISIBLE_COUNT);
+            const hasMore = extraConvos.length > 0;
+            const isMoreExpanded = isSearching
+                ? !searchCollapsedMoreProjects.has(group.project)
+                : expandedMoreProjects.has(group.project);
 
-                        <!-- 会话列表内容（折叠时隐藏） -->
-                        <div class="flex flex-col w-full pl-2 ${isCollapsed ? 'hidden' : ''}">
-                            <!-- 未归档活跃会话列表 -->
-                            <div class="flex flex-col w-full">
-                                ${activeConvos.map(convo => renderConversationRow(convo, false)).join('')}
-                            </div>
+            const isArchivedExpanded = isSearching
+                ? !searchCollapsedArchivedProjects.has(group.project)
+                : expandedArchivedProjects.has(group.project);
 
-                            <!-- 归档会话抽屉分割线与展开区域 (极简分割线+文字，无按钮与图标) -->
-                            ${archivedConvos.length > 0 ? `
-                                <div data-leviosa-toggle-archived="${escapeHtml(group.project)}" class="flex items-center py-2 px-2 my-1 cursor-pointer select-none text-muted-foreground/60 hover:text-muted-foreground transition-colors group/archived-divider">
-                                    <div class="h-px bg-border/40 grow"></div>
-                                    <span class="px-2.5 text-[11px] font-normal transition-colors group-hover/archived-divider:text-foreground">Archived (${archivedConvos.length})</span>
-                                    <div class="h-px bg-border/40 grow"></div>
-                                </div>
-                                <div class="flex flex-col w-full opacity-90 transition-all ${isArchivedExpanded ? '' : 'hidden'}">
-                                    ${archivedConvos.map(convo => renderConversationRow(convo, false)).join('')}
-                                </div>
+            const borderStyle = projectColor
+                ? `border: 1.5px solid ${projectColor}aa !important; box-shadow: 0 0 12px ${projectColor}25, 0 4px 16px rgba(0, 0, 0, 0.2) !important;`
+                : `border: 1px solid rgba(255, 255, 255, 0.08) !important; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15) !important;`;
+
+            html += `
+                <div data-project-group="${escapeHtml(group.project)}" class="leviosa-project-group flex flex-col gap-1 w-full rounded-xl p-1.5 transition-all" style="${borderStyle}">
+                    <!-- 可折叠的项目头部 -->
+                    <div data-leviosa-project="${escapeHtml(group.project)}" class="flex items-center gap-2 px-2.5 py-1.5 text-sm text-foreground hover:bg-muted/70 cursor-pointer select-none rounded-lg transition-colors group/header">
+                        <!-- 经典自然文件夹图标 -->
+                        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor" class="shrink-0 text-amber-500/80">
+                            <path d="M170-180q-29.15,0-49.58-20.42T100-250V-707.69q0-29.15 21.58-50.73T172.31-780H391.92l80,80H787.69q26.85,0 46.31,17.35T856.54-640H447.38l-80-80H172.31q-5.39,0-8.85,3.46T160-707.69v455.38q0,4.23 2.12,6.92t5.58,4.62L261-552.31H927.31L830.46-229.69q-6.85,22.54-25.65,36.11T763.08-180H170Zm60.54-60H770.77l75.46-252.31H306L230.54-240Zm0,0L306-492.31L230.54-240ZM160-640v-67.69q0-5.39 0-8.85t0-3.46v80Z"></path>
+                        </svg>
+
+                        <!-- 项目名称 -->
+                        <span class="truncate flex-1 font-semibold text-sm">${escapeHtml(group.project)}</span>
+
+                        <!-- 会话计数 (仅统计未归档活跃会话) 及独立统计子代理数量 -->
+                        <div class="flex items-center gap-1.5 shrink-0">
+                            <span class="text-xs px-2 py-0.5 rounded-full bg-muted text-muted-foreground font-medium">${badgeCount}</span>
+                            ${group.subagentCount > 0 ? `
+                                <span class="text-[11px] px-1.5 py-0.5 rounded-full bg-secondary/80 text-muted-foreground/80 font-normal" title="${group.subagentCount} background subagent tasks">
+                                    +${group.subagentCount} subagents
+                                </span>
                             ` : ''}
                         </div>
                     </div>
-                `;
-            }
-        } else {
-            // === 模式 2：平铺时间线模式 ===
-            html += `
-                <div class="flex flex-col w-full gap-1">
-                    ${data.items.map(convo => renderConversationRow(convo, true)).join('')}
+
+                    <!-- 会话列表内容（折叠时隐藏） -->
+                    <div class="flex flex-col w-full pl-2 ${isCollapsed ? 'hidden' : ''}">
+                        <!-- 默认展示的前 5 个会话 -->
+                        <div class="flex flex-col w-full">
+                            ${visibleConvos.map(convo => renderConversationRow(convo, false)).join('')}
+                        </div>
+
+                        <!-- 超过 5 个会话时的默认折叠区与展开/收起按钮 -->
+                        ${hasMore ? `
+                            <div class="flex flex-col w-full ${isMoreExpanded ? '' : 'hidden'}">
+                                ${extraConvos.map(convo => renderConversationRow(convo, false)).join('')}
+                            </div>
+                            <div data-leviosa-toggle-more="${escapeHtml(group.project)}" class="flex items-center justify-center gap-1.5 py-1 px-2 mt-0.5 rounded-md cursor-pointer select-none text-[11px] text-muted-foreground/75 hover:text-foreground hover:bg-muted/40 transition-colors">
+                                <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="transition-transform ${isMoreExpanded ? 'rotate-180' : ''}">
+                                    <polyline points="6 9 12 15 18 9"></polyline>
+                                </svg>
+                                <span>${isMoreExpanded ? 'Show less' : `Show ${extraConvos.length} more`}</span>
+                            </div>
+                        ` : ''}
+
+                        <!-- 归档会话抽屉分割线与展开区域 (极简分割线+文字，无按钮与图标) -->
+                        ${drawerArchivedConvos.length > 0 ? `
+                            <div data-leviosa-toggle-archived="${escapeHtml(group.project)}" class="flex items-center py-2 px-2 my-1 cursor-pointer select-none text-muted-foreground/60 hover:text-muted-foreground transition-colors group/archived-divider">
+                                <div class="h-px bg-border/40 grow"></div>
+                                <span class="px-2.5 text-[11px] font-normal transition-colors group-hover/archived-divider:text-foreground">Archived (${drawerArchivedConvos.length})</span>
+                                <div class="h-px bg-border/40 grow"></div>
+                            </div>
+                            <div class="flex flex-col w-full opacity-90 transition-all ${isArchivedExpanded ? '' : 'hidden'}">
+                                ${drawerArchivedConvos.map(convo => renderConversationRow(convo, false)).join('')}
+                            </div>
+                        ` : ''}
+                    </div>
                 </div>
             `;
         }
+    } else {
+        // === 模式 2：平铺时间线模式 ===
+        html += `
+            <div class="flex flex-col w-full gap-1">
+                ${data.items.map(convo => renderConversationRow(convo, true)).join('')}
+            </div>
+        `;
+    }
 
-        listEl.innerHTML = html;
+    listEl.innerHTML = html;
 
-        // 绑定折叠/展开事件
-        listEl.querySelectorAll('[data-leviosa-project]').forEach(header => {
-            header.addEventListener('click', () => {
-                const proj = header.getAttribute('data-leviosa-project');
-                if (collapsedProjects.has(proj)) {
-                    collapsedProjects.delete(proj);
-                } else {
-                    collapsedProjects.add(proj);
-                }
-                fetchAndRenderHistory();
-            });
+    // 绑定项目整组折叠/展开事件
+    listEl.querySelectorAll('[data-leviosa-project]').forEach(header => {
+        header.addEventListener('click', () => {
+            const proj = header.getAttribute('data-leviosa-project');
+            const targetSet = isSearching ? searchCollapsedProjects : collapsedProjects;
+            if (targetSet.has(proj)) {
+                targetSet.delete(proj);
+            } else {
+                targetSet.add(proj);
+            }
+            renderHistoryList(lastHistoryData);
         });
+    });
 
-        // 绑定归档会话抽屉分割线展开/收起事件
-        listEl.querySelectorAll('[data-leviosa-toggle-archived]').forEach(divider => {
-            divider.addEventListener('click', (e) => {
-                e.stopPropagation();
-                const proj = divider.getAttribute('data-leviosa-toggle-archived');
+    // 绑定超过 5 个会话时的展开/折叠切换事件
+    listEl.querySelectorAll('[data-leviosa-toggle-more]').forEach(toggle => {
+        toggle.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const proj = toggle.getAttribute('data-leviosa-toggle-more');
+            if (isSearching) {
+                if (searchCollapsedMoreProjects.has(proj)) {
+                    searchCollapsedMoreProjects.delete(proj);
+                } else {
+                    searchCollapsedMoreProjects.add(proj);
+                }
+            } else {
+                if (expandedMoreProjects.has(proj)) {
+                    expandedMoreProjects.delete(proj);
+                } else {
+                    expandedMoreProjects.add(proj);
+                }
+            }
+            renderHistoryList(lastHistoryData);
+        });
+    });
+
+    // 绑定归档会话抽屉分割线展开/收起事件
+    listEl.querySelectorAll('[data-leviosa-toggle-archived]').forEach(divider => {
+        divider.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const proj = divider.getAttribute('data-leviosa-toggle-archived');
+            if (isSearching) {
+                if (searchCollapsedArchivedProjects.has(proj)) {
+                    searchCollapsedArchivedProjects.delete(proj);
+                } else {
+                    searchCollapsedArchivedProjects.add(proj);
+                }
+            } else {
                 if (expandedArchivedProjects.has(proj)) {
                     expandedArchivedProjects.delete(proj);
                 } else {
                     expandedArchivedProjects.add(proj);
                 }
-                fetchAndRenderHistory();
-            });
-        });
-
-        // 绑定卡片行点击与跳转逻辑（彻底拦截浏览器默认跳转，执行平滑无刷新 SPA 定位；云端冷备会话拦截提示拉回恢复）
-        listEl.querySelectorAll('[data-leviosa-convo-id]').forEach(row => {
-            const convoId = row.getAttribute('data-leviosa-convo-id');
-            const isColdRow = row.getAttribute('data-cold-archived') === 'true';
-            const link = row.querySelector('a');
-
-            const handleNavigate = (e) => {
-                // 防御：若点击的是归档/删除/冷备恢复等操作按钮，不触发行级跳转
-                if (e.target.closest('button[data-action]')) return;
-                e.preventDefault();
-                e.stopPropagation();
-
-                if (isColdRow) {
-                    const rowTitle = row.getAttribute('data-convo-title') || convoId;
-                    const confirmed = window.confirm(`会话 "${rowTitle}" 当前处于冷备状态，是否立即拉回并恢复到本地？`);
-                    if (confirmed) {
-                        const restoreBtn = row.querySelector('button[data-action="restore_deep"]');
-                        if (restoreBtn) {
-                            restoreBtn.setAttribute('data-skip-confirm', '1');
-                            restoreBtn.setAttribute('data-navigate-after-restore', '1');
-                            restoreBtn.click();
-                        }
-                    }
-                    return;
-                }
-
-                navigateToConversation(convoId);
-                toggleHistoryView(false);
-            };
-
-            if (link) {
-                link.addEventListener('click', handleNavigate);
             }
-            row.addEventListener('click', handleNavigate);
+            renderHistoryList(lastHistoryData);
         });
+    });
 
-        // 绑定归档/重新打开、删除、冷备拉回恢复按钮操作
-        listEl.querySelectorAll('button[data-action]').forEach(btn => {
-            btn.addEventListener('click', async (e) => {
-                e.preventDefault();
-                e.stopPropagation();
+    // 绑定卡片行点击与跳转逻辑（彻底拦截浏览器默认跳转，执行平滑无刷新 SPA 定位；云端冷备会话拦截提示拉回恢复）
+    listEl.querySelectorAll('[data-leviosa-convo-id]').forEach(row => {
+        const convoId = row.getAttribute('data-leviosa-convo-id');
+        const isColdRow = row.getAttribute('data-cold-archived') === 'true';
+        const link = row.querySelector('a');
 
-                const action = btn.getAttribute('data-action');
-                const uuid = btn.getAttribute('data-convo-id');
-                const title = btn.getAttribute('data-convo-title') || '';
-                const project = btn.getAttribute('data-convo-project') || '';
+        const handleNavigate = (e) => {
+            // 防御：若点击的是归档/删除/冷备恢复等操作按钮，不触发行级跳转
+            if (e.target.closest('button[data-action]')) return;
+            e.preventDefault();
+            e.stopPropagation();
 
-                if (action === 'delete') {
-                    const confirmed = window.confirm(`确定要彻底删除会话 "${title || uuid}" 吗？\n（系统将自动在删除前创建安全深层备份）`);
+            if (isColdRow) {
+                const rowTitle = row.getAttribute('data-convo-title') || convoId;
+                const confirmed = window.confirm(`会话 "${rowTitle}" 当前处于冷备状态，是否立即拉回并恢复到本地？`);
+                if (confirmed) {
+                    const restoreBtn = row.querySelector('button[data-action="restore_deep"]');
+                    if (restoreBtn) {
+                        restoreBtn.setAttribute('data-skip-confirm', '1');
+                        restoreBtn.setAttribute('data-navigate-after-restore', '1');
+                        restoreBtn.click();
+                    }
+                }
+                return;
+            }
+
+            navigateToConversation(convoId);
+            toggleHistoryView(false);
+        };
+
+        if (link) {
+            link.addEventListener('click', handleNavigate);
+        }
+        row.addEventListener('click', handleNavigate);
+    });
+
+    // 绑定归档/重新打开、删除、冷备拉回恢复按钮操作
+    listEl.querySelectorAll('button[data-action]').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+
+            const action = btn.getAttribute('data-action');
+            const uuid = btn.getAttribute('data-convo-id');
+            const title = btn.getAttribute('data-convo-title') || '';
+            const project = btn.getAttribute('data-convo-project') || '';
+
+            if (action === 'delete') {
+                const confirmed = window.confirm(`确定要彻底删除会话 "${title || uuid}" 吗？\n（系统将自动在删除前创建安全深层备份）`);
+                if (!confirmed) return;
+            }
+
+            let navigateAfterRestore = false;
+            if (action === 'restore_deep') {
+                const skipConfirm = btn.getAttribute('data-skip-confirm') === '1';
+                navigateAfterRestore = btn.getAttribute('data-navigate-after-restore') === '1';
+                btn.removeAttribute('data-skip-confirm');
+                btn.removeAttribute('data-navigate-after-restore');
+
+                if (!skipConfirm) {
+                    const confirmed = window.confirm(`确定要从冷备拉回并恢复会话 "${title || uuid}" 吗？`);
                     if (!confirmed) return;
                 }
+            }
 
-                let navigateAfterRestore = false;
-                if (action === 'restore_deep') {
-                    const skipConfirm = btn.getAttribute('data-skip-confirm') === '1';
-                    navigateAfterRestore = btn.getAttribute('data-navigate-after-restore') === '1';
-                    btn.removeAttribute('data-skip-confirm');
-                    btn.removeAttribute('data-navigate-after-restore');
+            btn.disabled = true;
+            btn.style.opacity = '0.4';
 
-                    if (!skipConfirm) {
-                        const confirmed = window.confirm(`确定要从冷备拉回并恢复会话 "${title || uuid}" 吗？`);
-                        if (!confirmed) return;
+            try {
+                const params = new URLSearchParams({
+                    action,
+                    uuid,
+                    title,
+                    project
+                });
+                const res = await fetch(`${API_BASE}?${params.toString()}`);
+                const result = await res.json();
+                if (result.success) {
+                    await fetchAndRenderHistory();
+                    if (action === 'restore_deep' && navigateAfterRestore) {
+                        navigateToConversation(uuid);
+                        toggleHistoryView(false);
                     }
-                }
-
-                btn.disabled = true;
-                btn.style.opacity = '0.4';
-
-                try {
-                    const params = new URLSearchParams({
-                        action,
-                        uuid,
-                        title,
-                        project
-                    });
-                    const res = await fetch(`${API_BASE}?${params.toString()}`);
-                    const result = await res.json();
-                    if (result.success) {
-                        await fetchAndRenderHistory();
-                        if (action === 'restore_deep' && navigateAfterRestore) {
-                            navigateToConversation(uuid);
-                            toggleHistoryView(false);
-                        }
-                    } else {
-                        alert(`操作失败: ${result.error || '未知错误'}`);
-                        btn.disabled = false;
-                        btn.style.opacity = '';
-                    }
-                } catch (err) {
-                    alert(`网络请求异常: ${err.message}`);
+                } else {
+                    alert(`操作失败: ${result.error || '未知错误'}`);
                     btn.disabled = false;
                     btn.style.opacity = '';
                 }
-            });
+            } catch (err) {
+                alert(`网络请求异常: ${err.message}`);
+                btn.disabled = false;
+                btn.style.opacity = '';
+            }
         });
-
-    } catch (err) {
-        listEl.innerHTML = `<div class="p-6 text-center text-sm text-destructive">请求异常: ${err.message}</div>`;
-    }
+    });
 }
 
 /**

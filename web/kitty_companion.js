@@ -789,13 +789,26 @@ export function scanAndInjectCodeblockButtons() {
                 ? (firstHeaderChild.textContent || '').trim().toLowerCase()
                 : '';
 
-            const codeSample = extractCodeFromPre(pre);
             const existingBtn = actionGroup.querySelector('.ag-codeblock-kitty-btn');
+            const codeEl = pre.querySelector('code') || pre.querySelector('.code-block') || pre;
+            const cheapLen = (codeEl.textContent || '').length;
+            const sig = `${langLabel}:${cheapLen}`;
+
+            if (pre.dataset.agKittySig === sig && (existingBtn || pre.dataset.agKittyEligible === '0')) {
+                continue;
+            }
+
+            const codeSample = extractCodeFromPre(pre);
 
             if (!isEligibleShellCodeblock(langLabel, codeSample)) {
+                pre.dataset.agKittySig = sig;
+                pre.dataset.agKittyEligible = '0';
                 if (existingBtn) existingBtn.remove();
                 continue;
             }
+
+            pre.dataset.agKittySig = sig;
+            pre.dataset.agKittyEligible = '1';
 
             if (existingBtn) continue;
 

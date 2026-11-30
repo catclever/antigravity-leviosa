@@ -191,7 +191,9 @@ export function initArchiveHook() {
             }
         }, true);
 
-        const observer = new MutationObserver(() => {
+        const injectDeepArchiveBtn = () => {
+            if (document.getElementById('ag-deep-archive-btn')) return;
+
             // 寻找弹窗的标题 "Delete Conversation"
             const popupHeaders = Array.from(document.querySelectorAll('.font-medium.text-foreground'));
             const targetHeader = popupHeaders.find(el => el.textContent.trim() === 'Delete Conversation');
@@ -285,6 +287,17 @@ export function initArchiveHook() {
                     }
                 }
             }
+        };
+
+        let rafId = null;
+        const observer = new MutationObserver((mutations) => {
+            if (!mutations.some(m => m.addedNodes.length > 0)) return;
+            if (document.getElementById('ag-deep-archive-btn')) return;
+            if (rafId) return;
+            rafId = requestAnimationFrame(() => {
+                rafId = null;
+                injectDeepArchiveBtn();
+            });
         });
 
         observer.observe(document.body, { childList: true, subtree: true });

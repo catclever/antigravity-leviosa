@@ -439,11 +439,29 @@ export function extractActiveProjectName() {
         }
     }
 
-    // 1. 优先尝试从面包屑 (breadcrumb) 中提取，第一个面包屑通常就是项目根目录
-    const breadcrumbSegments = Array.from(document.querySelectorAll('span[data-testid="breadcrumb-segment"] .truncate'));
+    // 1. 优先尝试从面包屑 (breadcrumb) 中提取，兼容新版 <a> 标签及旧版 <span> 标签，并显式避开 Conversation 标题段
+    const projectBreadcrumb = document.querySelector('[data-testid="breadcrumb-segment"][aria-label^="Project:"]');
+    if (projectBreadcrumb) {
+        const truncateEl = projectBreadcrumb.querySelector('.truncate');
+        const text = (truncateEl ? truncateEl.textContent : '').trim();
+        if (text) {
+            return text;
+        }
+        const label = (projectBreadcrumb.getAttribute('aria-label') || '').replace(/^Project:\s*/i, '').trim();
+        if (label) {
+            return label;
+        }
+    }
+
+    const breadcrumbSegments = Array.from(document.querySelectorAll('[data-testid="breadcrumb-segment"]'));
     if (breadcrumbSegments.length > 0) {
         for (const segment of breadcrumbSegments) {
-            const text = segment.textContent.trim();
+            const ariaLabel = segment.getAttribute('aria-label') || '';
+            if (/^conversation:/i.test(ariaLabel)) {
+                continue;
+            }
+            const truncateEl = segment.querySelector('.truncate');
+            const text = (truncateEl ? truncateEl.textContent : segment.textContent || '').trim();
             if (text) {
                 return text;
             }
@@ -482,10 +500,13 @@ export function extractActiveProjectName() {
         }
     }
     
-    // 3. 降级：单目录模式。直接取最后一个可见的 truncate span
+    // 3. 降级：单目录模式。直接取最后一个可见的 truncate span（跳过明确标记为 Conversation 的面包屑节点）
     let result = null;
     for (let i = spans.length - 1; i >= 0; i--) {
         const span = spans[i];
+        if (span.closest('[data-testid="breadcrumb-segment"][aria-label^="Conversation:"]')) {
+            continue;
+        }
         const text = span.textContent.trim();
         if (text && text !== '/') {
             result = text;
@@ -544,6 +565,24 @@ function captureNativeIdeAnchor() {
 }
 
 function maintainSelectorButton() {
+    const existingBtn = document.getElementById('ag-app-selector-btn');
+    if (
+        existingBtn &&
+        existingBtn.isConnected &&
+        existingBtn.parentElement?.id !== 'ag-standalone-open-in-group'
+    ) {
+        const prev = existingBtn.previousElementSibling;
+        if (
+            prev &&
+            typeof prev.matches === 'function' &&
+            prev.matches('[data-testid^="open-editor"], [data-testid="install-editor"]') &&
+            (!CONFIG.renameNativeButton || document.getElementById('ag-pure-css-overrides'))
+        ) {
+            syncActionTooltip({ type: 'native', element: prev });
+            return;
+        }
+    }
+
     const anchorResult = captureNativeIdeAnchor();
     if (!anchorResult) return;
 
@@ -689,9 +728,18 @@ export function initProjectOpener() {
         maintainSelectorButton();
     };
 
-    const observer = new MutationObserver(checkAndInject);
+    let rafId = null;
+    const scheduleCheck = () => {
+        if (rafId) return;
+        rafId = requestAnimationFrame(() => {
+            rafId = null;
+            checkAndInject();
+        });
+    };
+
+    const observer = new MutationObserver(scheduleCheck);
     observer.observe(document.body, { childList: true, subtree: true });
 
-    setInterval(checkAndInject, 800);
-    setTimeout(checkAndInject, 2000);
+    checkAndInject();
+    setInterval(checkAndInject, 1500);
 }

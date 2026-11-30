@@ -2048,18 +2048,23 @@ function initSelectionEditorButton() {
         setTimeout(checkAndInjectButton, 300);
     });
 
-    // MutationObserver 监听 Quote 浮动栏动态挂载
-    const observer = new MutationObserver((mutations) => {
-        for (const m of mutations) {
-            if (m.addedNodes.length > 0) {
-                const quoteBtn = document.querySelector('button[data-testid="selection-quote-button"]');
-                if (quoteBtn) {
-                    checkAndInjectButton();
-                    setTimeout(checkAndInjectButton, 50);
-                    break;
-                }
+    // MutationObserver 监听 Quote 浮动栏动态挂载（rAF 节流）
+    let rafId = null;
+    const scheduleQuoteCheck = () => {
+        if (rafId) return;
+        rafId = requestAnimationFrame(() => {
+            rafId = null;
+            const quoteBtn = document.querySelector('button[data-testid="selection-quote-button"]');
+            if (quoteBtn) {
+                checkAndInjectButton();
+                setTimeout(checkAndInjectButton, 50);
             }
-        }
+        });
+    };
+
+    const observer = new MutationObserver((mutations) => {
+        if (!mutations.some(m => m.addedNodes.length > 0)) return;
+        scheduleQuoteCheck();
     });
 
     observer.observe(document.body, { childList: true, subtree: true });
