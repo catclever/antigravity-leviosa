@@ -38,9 +38,10 @@ export function initPanelInject() {
 
     let isOpen = false;
     let wrapper = null;
-    let panel = null; 
+    let panel = null;
     let animationFrameId = null;
     let cachedReactNavigate = null;
+    const expandedCompletedArchivedProjects = new Set();
 
     function getCurrentConversationUuid() {
         const match = window.location.pathname.match(/\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
@@ -154,9 +155,9 @@ export function initPanelInject() {
         if (proj && proj !== 'Unknown') return proj;
 
         try {
-            const activeSidebarRow = document.querySelector('nav a[href="' + window.location.pathname + '"]') 
+            const activeSidebarRow = document.querySelector('nav a[href="' + window.location.pathname + '"]')
                                     || document.querySelector('div[role="button"].bg-secondary, button.bg-secondary, .group.bg-secondary');
-            
+
             if (activeSidebarRow) {
                 const rowDom = activeSidebarRow.closest('div[role="button"], button, a, .group, [data-testid="conversation-row-sidebar"]');
                 if (rowDom) {
@@ -333,7 +334,7 @@ export function initPanelInject() {
         const content = document.createElement('div');
         content.id = 'leviosa-pm-content';
         content.className = "flex-1 overflow-y-auto p-4 bg-transparent flex flex-col gap-4 relative z-10";
-        
+
         panel.appendChild(bgLayer);
         panel.appendChild(content);
         wrapper.appendChild(panel);
@@ -343,7 +344,7 @@ export function initPanelInject() {
             if (!isOpen) return;
             if (wrapper.contains(e.target)) return;
             if (document.getElementById('leviosa-pm-btn')?.contains(e.target)) return;
-            
+
             const searchBtn = document.querySelector('[data-testid="sidebar-search-button"]');
             if (searchBtn) {
                 const topbar = searchBtn.closest('header') || searchBtn.closest('div.sticky, div.flex.items-center.justify-between');
@@ -368,10 +369,10 @@ export function initPanelInject() {
             return cachedRightSidebar;
         }
         lastSidebarScan = now;
-        
+
         const candidates = document.querySelectorAll('aside, section, [id*="idePanel"], [id*="Side"], [data-testid*="sidebar"], [data-testid*="panel"], .border-l, .flex-col');
         let bestCandidate = null;
-        
+
         for (const el of candidates) {
             const rect = el.getBoundingClientRect();
             if (rect.height > window.innerHeight * 0.4 && rect.width > 50 && rect.width < window.innerWidth * 0.5) {
@@ -384,7 +385,7 @@ export function initPanelInject() {
                 }
             }
         }
-        
+
         cachedRightSidebar = bestCandidate;
         return bestCandidate;
     }
@@ -396,9 +397,9 @@ export function initPanelInject() {
             const container = searchBtn.closest('.flex.items-center.gap-1')?.parentElement;
             if (container) topOffset = container.getBoundingClientRect().bottom;
         }
-        
+
         let rightEdge = window.innerWidth;
-        
+
         const sidebar = detectRightSidebar();
         if (sidebar) {
             const sbLeft = sidebar.getBoundingClientRect().left;
@@ -406,9 +407,9 @@ export function initPanelInject() {
                 rightEdge = sbLeft;
             }
         }
-        
+
         wrapper.style.top = `${topOffset}px`;
-        wrapper.style.left = '0px'; 
+        wrapper.style.left = '0px';
         wrapper.style.width = `${rightEdge}px`;
 
         const bgLayer = document.getElementById('leviosa-pm-bg');
@@ -433,13 +434,13 @@ export function initPanelInject() {
             wrapper.style.pointerEvents = 'auto';
             panel.style.transform = 'translateY(0)';
             fetchAndRenderData();
-            
+
             layoutLoop();
         } else {
             panel.style.transform = 'translateY(-100%)';
             wrapper.style.pointerEvents = 'none';
-            setTimeout(() => { if(!isOpen) wrapper.style.height = '0'; }, 300);
-            
+            setTimeout(() => { if (!isOpen) wrapper.style.height = '0'; }, 300);
+
             if (animationFrameId) {
                 cancelAnimationFrame(animationFrameId);
                 animationFrameId = null;
@@ -500,14 +501,14 @@ export function initPanelInject() {
 
     window.leviosaCompleteTask = async function(taskId) {
         const currentProject = getCurrentProjectName();
-        if(!currentProject) return;
+        if (!currentProject) return;
         try {
             const res = await fetch(`${API_BASE}?action=complete_task&project=${encodeURIComponent(currentProject)}&task=${encodeURIComponent(taskId)}`);
             const data = await res.json();
             if (data.success) {
                 fetchAndRenderData();
             }
-        } catch(e) {}
+        } catch (e) {}
     };
 
     window.leviosaAbandonTask = async function(taskId) {
@@ -515,7 +516,7 @@ export function initPanelInject() {
             return;
         }
         const currentProject = getCurrentProjectName();
-        if(!currentProject) return;
+        if (!currentProject) return;
         try {
             const res = await fetch(`${API_BASE}?action=abandon_task&project=${encodeURIComponent(currentProject)}&task=${encodeURIComponent(taskId)}`);
             const data = await res.json();
@@ -524,7 +525,7 @@ export function initPanelInject() {
             } else {
                 alert(`删除失败: ${data.error || '未知错误'}`);
             }
-        } catch(e) {
+        } catch (e) {
             console.error('Abandon task failed', e);
         }
     };
@@ -539,7 +540,7 @@ export function initPanelInject() {
                     return;
                 }
             }
-        } catch(e) {
+        } catch (e) {
             console.warn('[leviosaOpenTask] backend open failed, falling back to protocol navigation', e);
         }
 
@@ -581,7 +582,7 @@ export function initPanelInject() {
         // 4. 等待新会话挂载并填充输入框
         const startTime = Date.now();
         const inputSelector = 'div[aria-label="Message input"][contenteditable="true"], div[data-lexical-editor="true"], [contenteditable="true"]';
-        
+
         const pollTimer = setInterval(() => {
             const inputEl = document.querySelector(inputSelector);
             if (inputEl) {
@@ -609,7 +610,7 @@ export function initPanelInject() {
     async function fetchAndRenderData() {
         const content = document.getElementById('leviosa-pm-content');
         const currentProject = getCurrentProjectName();
-        
+
         if (!currentProject) {
             content.innerHTML = `<div class="text-yellow-500 p-4 text-sm text-center mt-10">未检测到当前选中的项目上下文。</div>`;
             return;
@@ -617,17 +618,17 @@ export function initPanelInject() {
 
         try {
             content.innerHTML = `<div class="flex items-center justify-center h-full text-muted-foreground text-sm">正在拉取...</div>`;
-            
+
             const tasksRes = await fetch(`${API_BASE}?action=get_tasks&project=${encodeURIComponent(currentProject)}`);
             const tasksData = await tasksRes.json();
-            
+
             if (tasksData.success) {
-                renderKanban(tasksData.tasks, content, tasksData.path);
+                renderKanban(tasksData.tasks, content, tasksData.path, currentProject);
             }
         } catch (err) {}
     }
 
-    function renderKanban(tasks, contentNode, tasksPath) {
+    function renderKanban(tasks, contentNode, tasksPath, projectName) {
         window.leviosaTasksCache = tasks;
         const currentConvoUuid = getCurrentConversationUuid();
         const isCurrentSessionTask = (t) => Boolean(currentConvoUuid && t.session && t.session.toLowerCase() === currentConvoUuid);
@@ -635,7 +636,7 @@ export function initPanelInject() {
 
         const backlogStates = ['backlog', 'todo', 'pending', 'open'];
         const completedStates = ['completed', 'done', 'closed', 'resolved'];
-        
+
         const backlog = tasks.filter(t => backlogStates.includes(t.status));
         const completed = tasks.filter(t => completedStates.includes(t.status));
         const active = tasks.filter(t => !backlogStates.includes(t.status) && !completedStates.includes(t.status));
@@ -724,7 +725,11 @@ export function initPanelInject() {
                 } else if (t.session) {
                     const sessionTitleText = escapeAttr(t.sessionInfo?.sessionTitle || t.session);
                     if (t.sessionInfo?.deepArchived) {
-                        sessionPillHtml = `<span onclick="event.stopPropagation()" title="关联会话已深归档冷备: ${sessionTitleText}" class="leviosa-session-cold-pill text-[10px] px-1.5 py-0.5 rounded bg-white/[0.04] text-muted-foreground/75 border border-white/10 inline-flex items-center gap-1 cursor-default">☁️ 已冷备</span>`;
+                        if (t.sessionInfo.localEvicted) {
+                            sessionPillHtml = `<span onclick="event.stopPropagation()" title="关联会话已深归档至云端: ${sessionTitleText}" class="leviosa-session-cold-pill text-[10px] px-1.5 py-0.5 rounded bg-white/[0.04] text-muted-foreground/75 border border-white/10 inline-flex items-center gap-1 cursor-default">☁️ 云端冷备</span>`;
+                        } else {
+                            sessionPillHtml = `<span onclick="event.stopPropagation()" title="关联会话已深归档至本地压缩包: ${sessionTitleText}" class="leviosa-session-cold-pill text-[10px] px-1.5 py-0.5 rounded bg-white/[0.04] text-muted-foreground/75 border border-white/10 inline-flex items-center gap-1 cursor-default">📦 本地冷备</span>`;
+                        }
                     } else if (t.sessionInfo?.existsInDb !== false) {
                         const jumpLabel = t.sessionInfo?.archived ? '📦 跳转归档' : '💬 跳转对话';
                         const safeSessionId = escapeAttr(t.session);
@@ -733,7 +738,7 @@ export function initPanelInject() {
                 }
 
                 const tagsHtml = t.tags.map(tag => `<span class="text-[10px] px-1.5 py-0.5 border border-white/10 rounded text-muted-foreground/80 bg-white/[0.03]">${tag}</span>`).join('');
-                
+
                 const actionBtn = t.status === 'in_review' ? `
                     <div class="mt-3 pt-3 border-t border-white/10">
                         <button onclick="event.stopPropagation(); window.leviosaCompleteTask('${t.id}')" class="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg bg-green-500/15 text-green-400 hover:bg-green-500/25 transition-colors text-xs font-medium border border-green-500/30 shadow-sm cursor-pointer">
@@ -771,10 +776,10 @@ export function initPanelInject() {
                     if (!isNaN(d.getTime())) {
                         const now = new Date();
                         const isToday = d.toDateString() === now.toDateString();
-                        const timeStr = isToday 
+                        const timeStr = isToday
                             ? `今天 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
                             : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-                        
+
                         completionTimeHtml = `
                             <span class="text-[9px] px-1.5 py-0.5 rounded text-muted-foreground/60 border border-white/5 bg-white/[0.02] ml-auto shrink-0 flex items-center gap-1 font-mono" title="完成时间: ${d.toLocaleString()}">
                                 <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="opacity-70"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
@@ -812,7 +817,35 @@ export function initPanelInject() {
                     </div>`;
             }).join('');
         }
-        
+
+        // Completed 栏：将非当前会话且关联已归档/深归档会话的任务收拢至默认折叠抽屉，Backlog/Active 保持全量展开
+        const visibleCompleted = [];
+        const archivedCompleted = [];
+        for (const t of completed) {
+            const isArchivedSessionTask = !isCurrentSessionTask(t) && Boolean(t.sessionInfo?.archived || t.sessionInfo?.deepArchived);
+            if (isArchivedSessionTask) {
+                archivedCompleted.push(t);
+            } else {
+                visibleCompleted.push(t);
+            }
+        }
+
+        const projectKey = projectName || getCurrentProjectName() || '__default__';
+        const isCompletedArchivedExpanded = expandedCompletedArchivedProjects.has(projectKey);
+
+        const visibleCompletedHtml = visibleCompleted.length > 0
+            ? generateTaskCards(visibleCompleted, 'completed')
+            : (archivedCompleted.length === 0 ? generateTaskCards([], 'completed') : '');
+
+        const archivedCompletedDrawerHtml = archivedCompleted.length > 0 ? `
+            <div data-leviosa-toggle-completed-archived="1" class="flex items-center py-2 px-1 my-1 cursor-pointer select-none text-muted-foreground/60 hover:text-muted-foreground transition-colors group/archived-divider">
+                <div class="h-px bg-white/10 grow"></div>
+                <span class="px-2.5 text-[11px] font-normal transition-colors group-hover/archived-divider:text-foreground">已归档会话任务 (${archivedCompleted.length}) ${isCompletedArchivedExpanded ? '▾' : '▸'}</span>
+                <div class="h-px bg-white/10 grow"></div>
+            </div>
+            <div id="leviosa-completed-archived-list" class="flex flex-col gap-3 ${isCompletedArchivedExpanded ? '' : 'hidden'}">${generateTaskCards(archivedCompleted, 'completed')}</div>
+        ` : '';
+
         let emptyTasksWarning = '';
         if (tasks.length === 0) {
             emptyTasksWarning = `<div class="col-span-3 text-center py-6 text-sm text-yellow-400 bg-yellow-500/10 border border-yellow-500/20 rounded-xl mb-4 backdrop-blur-md">
@@ -829,7 +862,7 @@ export function initPanelInject() {
                     <div class="flex flex-col gap-3 p-3.5 rounded-2xl border border-white/10 shadow-lg"
                          style="background-color: rgba(22, 25, 32, 0.52); backdrop-filter: blur(24px) saturate(160%); -webkit-backdrop-filter: blur(24px) saturate(160%);">
                         <h3 class="text-xs font-bold text-muted-foreground uppercase tracking-wider flex items-center justify-between">
-                            Backlog 
+                            Backlog
                             <span class="bg-black/30 border border-white/10 text-foreground px-2 py-0.5 rounded-full text-[10px] shadow-sm">${backlog.length}</span>
                         </h3>
                         <div class="flex flex-col gap-3 overflow-y-auto pb-4">${generateTaskCards(backlog, 'backlog')}</div>
@@ -839,7 +872,7 @@ export function initPanelInject() {
                     <div class="flex flex-col gap-3 p-3.5 rounded-2xl border border-blue-400/20 shadow-lg"
                          style="background-color: rgba(16, 18, 24, 0.18); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);">
                         <h3 class="text-xs font-bold text-blue-400 uppercase tracking-wider flex items-center justify-between">
-                            Active 
+                            Active
                             <span class="bg-blue-500/20 border border-blue-500/30 text-blue-300 px-2 py-0.5 rounded-full text-[10px] shadow-sm">${active.length}</span>
                         </h3>
                         <div class="flex flex-col gap-3 overflow-y-auto pb-4">${generateTaskCards(active, 'active')}</div>
@@ -849,13 +882,36 @@ export function initPanelInject() {
                     <div class="flex flex-col gap-3 p-3.5 rounded-2xl border border-white/10 shadow-lg"
                          style="background-color: rgba(22, 25, 32, 0.52); backdrop-filter: blur(24px) saturate(160%); -webkit-backdrop-filter: blur(24px) saturate(160%);">
                         <h3 class="text-xs font-bold text-muted-foreground uppercase tracking-wider flex items-center justify-between">
-                            Completed 
+                            Completed
                             <span class="bg-black/30 border border-white/10 text-foreground px-2 py-0.5 rounded-full text-[10px] shadow-sm">${completed.length}</span>
                         </h3>
-                        <div class="flex flex-col gap-3 overflow-y-auto pb-4">${generateTaskCards(completed, 'completed')}</div>
+                        <div class="flex flex-col gap-3 overflow-y-auto pb-4">${visibleCompletedHtml}${archivedCompletedDrawerHtml}</div>
                     </div>
                 </div>
             </div>
         `;
+
+        const completedArchivedToggle = contentNode.querySelector('[data-leviosa-toggle-completed-archived]');
+        if (completedArchivedToggle) {
+            completedArchivedToggle.addEventListener('click', (e) => {
+                e.stopPropagation();
+                let isNowExpanded = false;
+                if (expandedCompletedArchivedProjects.has(projectKey)) {
+                    expandedCompletedArchivedProjects.delete(projectKey);
+                    isNowExpanded = false;
+                } else {
+                    expandedCompletedArchivedProjects.add(projectKey);
+                    isNowExpanded = true;
+                }
+                const listEl = contentNode.querySelector('#leviosa-completed-archived-list');
+                if (listEl) {
+                    listEl.classList.toggle('hidden', !isNowExpanded);
+                }
+                const labelEl = completedArchivedToggle.querySelector('span');
+                if (labelEl) {
+                    labelEl.textContent = `已归档会话任务 (${archivedCompleted.length}) ${isNowExpanded ? '▾' : '▸'}`;
+                }
+            });
+        }
     }
 }

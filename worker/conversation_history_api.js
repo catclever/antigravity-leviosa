@@ -5,9 +5,12 @@ const path = require('path');
 const os = require('os');
 const fs = require('fs');
 const util = require('util');
+const { pathToFileURL } = require('url');
 
 const execFileAsync = util.promisify(execFile);
 const PROJECT_MAP_CACHE_TTL_MS = 60 * 1000;
+const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DB_META_CACHE_MAX_SIZE = 2000;
 
 function runSqliteAsync(dbPath, sql) {
     return execFileAsync('sqlite3', [dbPath, sql], {
@@ -19,6 +22,10 @@ function runSqliteAsync(dbPath, sql) {
 
 function isValidUuid(id) {
     return typeof id === 'string' && /^[a-f0-9][a-f0-9\-]{3,63}$/i.test(id) && id.includes('-');
+}
+
+function isStrictUuid(id) {
+    return typeof id === 'string' && STRICT_UUID_RE.test(id);
 }
 
 function formatRelativeTime(dateStr) {
@@ -58,17 +65,289 @@ function formatIsoToSqliteUtc(isoStr) {
     }
 }
 
-function extractProjectName(workspaceUrisRaw) {
-    if (!workspaceUrisRaw) return 'General';
+function extractProjectNameOrNull(workspaceUrisRaw) {
+    if (!workspaceUrisRaw) return null;
     try {
         const uris = JSON.parse(workspaceUrisRaw);
         if (Array.isArray(uris) && uris.length > 0) {
             const first = uris[0];
-            const clean = decodeURIComponent(first.split('/').filter(Boolean).pop());
-            if (clean) return clean;
+            if (typeof first === 'string' && first.trim()) {
+                const lastSeg = first.split('/').filter(Boolean).pop();
+                if (lastSeg) {
+                    const clean = decodeURIComponent(lastSeg);
+                    if (clean) return clean;
+                }
+            }
         }
     } catch (e) {}
-    return 'General';
+    return null;
+}
+
+function extractProjectName(workspaceUrisRaw) {
+    return extractProjectNameOrNull(workspaceUrisRaw) || 'General';
+}
+
+/*
+ * [Bug Fix Document - Task 108]
+ * 1. Problem: Subagent counting in `action === 'list'` previously relied solely on a raw SQLite
+ *    GROUP BY query that (a) counted CLI main sessions (`source = 'CORTEX_TRAJECTORY_SOURCE_CLI'`)
+ *    as subagents, (b) counted ghost SQLite rows whose physical `.db`/`brain/` artifacts were already
+ *    deleted, (c) missed unindexed disk-only subagent `.db` files left behind after premature SQLite
+ *    deletions, and (d) broke conservation between `totalSubagents` and visible `groups` when search
+ *    or status filters were active.
+ * 2. Method:
+ *    - Implemented a pure-JS protobuf wire parser (`parseProtobufFields`) + strictly read-only
+ *      `immutable=1` SQLite metadata reader (`inspectTrajectoryDbMeta`) with bounded memoization in
+ *      `globalThis.__leviosaDbMetaCache` (max 2000 entries) so unindexed disk-only IDE/CLI `.db`
+ *      trajectories can be authoritatively classified via protobuf fields 5 (`parent_conversation_id`),
+ *      6 (`root_conversation_id`), and 17 (`nesting_depth >= 1`).
+ *    - Verified SQLite subagent rows against physical `conversations/` and `brain/` presence across
+ *      both IDE and CLI roots, separating pure ghost rows into `ghostSubagents` without inflating
+ *      `totalSubagents`, and enforcing strict visible/unattached conservation under filters.
+ * 3. Caveat:
+ *    - `inspectTrajectoryDbMeta` MUST ALWAYS open `.db` files via `file:...?mode=ro&immutable=1`
+ *      (never plain `mode=ro`), otherwise SQLite updates `.db-shm` mtime on WAL databases and causes
+ *      cleanup age checks to misclassify old trajectories as freshly active.
+ */
+function readProtobufVarint(buf, pos) {
+    let shift = 0n;
+    let val = 0n;
+    const len = buf.length;
+    while (pos < len) {
+        const b = buf[pos++];
+        val |= BigInt(b & 0x7f) << shift;
+        if ((b & 0x80) === 0) {
+            return { value: val, nextPos: pos };
+        }
+        shift += 7n;
+        if (shift > 63n) {
+            throw new Error('protobuf varint overflow');
+        }
+    }
+    throw new Error('truncated protobuf varint');
+}
+
+function parseProtobufFields(buf) {
+    const fields = Object.create(null);
+    if (!buf || buf.length === 0) {
+        return fields;
+    }
+    let pos = 0;
+    const len = buf.length;
+    while (pos < len) {
+        const keyRes = readProtobufVarint(buf, pos);
+        pos = keyRes.nextPos;
+        const fieldNum = Number(keyRes.value >> 3n);
+        const wireType = Number(keyRes.value & 0x07n);
+        let val;
+        if (wireType === 0) {
+            const vRes = readProtobufVarint(buf, pos);
+            pos = vRes.nextPos;
+            val = Number(vRes.value);
+        } else if (wireType === 1) {
+            if (pos + 8 > len) throw new Error('truncated 64-bit protobuf field');
+            val = buf.subarray(pos, pos + 8);
+            pos += 8;
+        } else if (wireType === 2) {
+            const lRes = readProtobufVarint(buf, pos);
+            pos = lRes.nextPos;
+            const byteLen = Number(lRes.value);
+            if (byteLen < 0 || pos + byteLen > len) throw new Error('truncated length-delimited protobuf field');
+            val = buf.subarray(pos, pos + byteLen);
+            pos += byteLen;
+        } else if (wireType === 5) {
+            if (pos + 4 > len) throw new Error('truncated 32-bit protobuf field');
+            val = buf.subarray(pos, pos + 4);
+            pos += 4;
+        } else {
+            throw new Error(`unsupported protobuf wire type ${wireType}`);
+        }
+        if (!fields[fieldNum]) fields[fieldNum] = [];
+        fields[fieldNum].push(val);
+    }
+    return fields;
+}
+
+function decodeProtobufUuid(fields, fieldNum) {
+    const vals = fields[fieldNum];
+    if (!Array.isArray(vals)) return null;
+    for (const raw of vals) {
+        if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) {
+            const s = Buffer.from(raw).toString('utf-8').trim();
+            if (isStrictUuid(s)) {
+                return s.toLowerCase();
+            }
+        }
+    }
+    return null;
+}
+
+async function inspectTrajectoryDbMeta(filePath) {
+    const emptyMeta = {
+        readable: false,
+        hasBlob: false,
+        isSubagent: false,
+        parentId: null,
+        rootId: null,
+        nestingDepth: null
+    };
+    try {
+        const st = await fs.promises.stat(filePath);
+        if (!st.isFile()) return emptyMeta;
+
+        if (!(globalThis.__leviosaDbMetaCache instanceof Map)) {
+            globalThis.__leviosaDbMetaCache = new Map();
+        }
+        const cache = globalThis.__leviosaDbMetaCache;
+        const cacheKey = `${filePath}:${st.mtimeMs}:${st.size}`;
+        if (cache.has(cacheKey)) {
+            return cache.get(cacheKey);
+        }
+
+        const uri = `${pathToFileURL(path.resolve(filePath)).href}?mode=ro&immutable=1`;
+        const sql = "SELECT hex(data) FROM trajectory_metadata_blob ORDER BY CASE WHEN id = 'main' THEN 0 ELSE 1 END LIMIT 1;";
+        const { stdout } = await execFileAsync('sqlite3', [uri, sql], {
+            encoding: 'utf-8',
+            timeout: 3000,
+            maxBuffer: 2 * 1024 * 1024
+        });
+
+        const hexStr = (stdout || '').trim();
+        const meta = { ...emptyMeta, readable: true };
+        if (hexStr && /^[0-9a-fA-F]+$/.test(hexStr) && hexStr.length % 2 === 0) {
+            const blob = Buffer.from(hexStr, 'hex');
+            const fields = parseProtobufFields(blob);
+            meta.hasBlob = true;
+            meta.parentId = decodeProtobufUuid(fields, 5);
+            meta.rootId = decodeProtobufUuid(fields, 6);
+            if (Array.isArray(fields[17]) && typeof fields[17][0] === 'number') {
+                meta.nestingDepth = fields[17][0];
+            }
+            meta.isSubagent = Boolean(meta.parentId) || (meta.nestingDepth !== null && meta.nestingDepth >= 1);
+        }
+
+        if (cache.size >= DB_META_CACHE_MAX_SIZE) {
+            const oldestKey = cache.keys().next().value;
+            if (oldestKey !== undefined) cache.delete(oldestKey);
+        }
+        cache.set(cacheKey, meta);
+        return meta;
+    } catch (e) {
+        return emptyMeta;
+    }
+}
+
+async function mapWithConcurrency(items, concurrency, fn) {
+    if (!items || items.length === 0) return [];
+    const results = new Array(items.length);
+    let cursor = 0;
+    const workerCount = Math.min(Math.max(1, concurrency), items.length);
+    const workers = [];
+    for (let w = 0; w < workerCount; w++) {
+        workers.push((async () => {
+            while (cursor < items.length) {
+                const idx = cursor++;
+                results[idx] = await fn(items[idx], idx);
+            }
+        })());
+    }
+    await Promise.all(workers);
+    return results;
+}
+
+async function scanConversationsDir(dirPath) {
+    try {
+        const fnames = await fs.promises.readdir(dirPath);
+        const convSet = new Set();
+        const dbFileMap = new Map();
+        for (const fname of fnames) {
+            if (fname.endsWith('.db')) {
+                const stem = fname.slice(0, -3).toLowerCase();
+                if (isValidUuid(stem)) {
+                    convSet.add(stem);
+                    dbFileMap.set(stem, path.join(dirPath, fname));
+                }
+            } else if (fname.endsWith('.pb')) {
+                const stem = fname.slice(0, -3).toLowerCase();
+                if (isValidUuid(stem)) {
+                    convSet.add(stem);
+                }
+            }
+        }
+        return { ok: true, missing: false, convSet, dbFileMap };
+    } catch (e) {
+        return {
+            ok: false,
+            missing: Boolean(e && e.code === 'ENOENT'),
+            convSet: new Set(),
+            dbFileMap: new Map()
+        };
+    }
+}
+
+async function scanBrainDir(dirPath) {
+    try {
+        const dirents = await fs.promises.readdir(dirPath, { withFileTypes: true });
+        const brainSet = new Set();
+        for (const d of dirents) {
+            if (d.isDirectory()) {
+                const lower = d.name.toLowerCase();
+                if (isValidUuid(lower)) {
+                    brainSet.add(lower);
+                }
+            }
+        }
+        return { ok: true, missing: false, brainSet };
+    } catch (e) {
+        return {
+            ok: false,
+            missing: Boolean(e && e.code === 'ENOENT'),
+            brainSet: new Set()
+        };
+    }
+}
+
+function parseSummariesProjectOutput(rawText) {
+    const uuidSet = new Set();
+    const projectMap = new Map();
+    if (!rawText) return { uuidSet, projectMap };
+    for (const line of rawText.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        const pipeIdx = line.indexOf('|');
+        const rawId = pipeIdx >= 0 ? line.slice(0, pipeIdx) : line;
+        const uris = pipeIdx >= 0 ? line.slice(pipeIdx + 1) : '';
+        const cleanId = rawId.trim().toLowerCase();
+        if (!cleanId) continue;
+        uuidSet.add(cleanId);
+        const proj = extractProjectNameOrNull(uris);
+        if (proj) {
+            projectMap.set(cleanId, proj);
+        }
+    }
+    return { uuidSet, projectMap };
+}
+
+function parseSubagentDetailRows(rawText) {
+    const rows = [];
+    if (!rawText) return rows;
+    for (const line of rawText.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        const parts = line.split('|');
+        if (parts.length < 5) continue;
+        const cid = (parts[0] || '').trim().toLowerCase();
+        if (!cid) continue;
+        const uris = parts[1] || '';
+        const parentId = (parts[2] || '').trim().toLowerCase();
+        const status = (parts[3] || '').trim();
+        const notFullyIdle = (parts[4] || '').trim();
+        rows.push({
+            id: cid,
+            uris,
+            parentId: isValidUuid(parentId) ? parentId : null,
+            isRunning: status === 'CASCADE_RUN_STATUS_RUNNING' || notFullyIdle === '1'
+        });
+    }
+    return rows;
 }
 
 function deriveConversationTitle(title, preview) {
@@ -130,7 +409,9 @@ module.exports = async function(query = {}) {
     const includeSubagents = query.includeSubagents === 'true';
 
     const workspaceRoot = process.env.AGY_WORKSPACE_ROOT || path.join(os.homedir(), '.gemini/antigravity');
+    const cliRoot = process.env.AGY_CLI_ROOT || path.join(os.homedir(), '.gemini', 'antigravity-cli');
     const dbPath = path.join(workspaceRoot, 'conversation_summaries.db');
+    const cliDbPath = path.join(cliRoot, 'conversation_summaries.db');
     const archiveScriptPath = process.env.AGY_ARCHIVE_SCRIPT_PATH || path.join(__dirname, '..', 'web', 'agy_archive.js');
     const archivesIndexPath = process.env.AGY_ARCHIVES_INDEX || (
         process.env.AGY_ARCHIVES_DIR
@@ -256,20 +537,26 @@ module.exports = async function(query = {}) {
     }
 
     /*
-     * [Bug Fix Document - Task 073]
-     * 1. Problem: Previously, `action === 'list'` returned early (`{ total: 0, groups: [], items: [] }`)
-     *    whenever SQLite returned 0 rows (e.g. `filter === 'archived'` when all archived items had been
-     *    deep-archived and purged from SQLite), and never surfaced cold-archived conversations stored in
-     *    `archive_index.json` / `alist:115`.
+     * [Bug Fix Document - Task 073 & Task 108]
+     * 1. Problem:
+     *    - (Task 073) `action === 'list'` previously returned early on empty SQLite output and never
+     *      surfaced cold-archived conversations stored in `archive_index.json`.
+     *    - (Task 108) Subagent counters overcounted ghost SQLite rows and CLI main sessions before clean,
+     *      undercounted disk-only unindexed subagent `.db` files after clean, omitted CLI subagents, and
+     *      violated `totalSubagents === sum(groups.subagentCount)` under search/status filters.
      * 2. Method:
-     *    - Query `allDbUuidSet` across `conversation_summaries` so we know definitively which indexed
-     *      deep archives are no longer in SQLite (`coldArchived: true`).
-     *    - Do not return early on empty SQLite output; when `filter === 'all' || filter === 'archived'`,
-     *      merge cold-archived records from `archivesIndexPath`, apply search filtering, and sort all items
-     *      and project groups chronologically descending by `lastModTime`.
+     *    - Query `conversation_summaries` once for both `allDbUuidSet` and `allSummaryProjectMap`.
+     *    - Query true subagent rows (`nesting_depth > 0 OR parent_conversation_id != ''`) from both IDE
+     *      and CLI SQLite databases, verify physical presence across `conversations/` & `brain/` (moving
+     *      non-running missing-artifact rows to `ghostSubagents`), and inspect unindexed `.db` files via
+     *      `immutable=1` protobuf metadata to catch disk-only subagents across IDE and CLI roots.
+     *    - Enforce strict conservation: under `search || filter !== 'all'`, `totalSubagents = visibleSubagents`
+     *      and `unattachedSubagents = 0`; otherwise `totalSubagents = visibleSubagents + unattachedSubagents`.
      * 3. Caveat:
-     *    - Validate every key in `archive_index.json` with `isValidUuid` before merging so non-UUID keys
-     *      (if ever introduced) can never pollute conversation lists.
+     *    - Validate every key in `archive_index.json` with `isValidUuid` before merging.
+     *    - Keep `localConvSet` as the union of IDE and CLI conversation UUIDs for main-conversation
+     *      `hasLocalData` checks, while keeping `localIdeConvSet` / `localCliConvSet` distinct for
+     *      per-root subagent classification.
      */
     if (action === 'list') {
         try {
@@ -318,35 +605,58 @@ module.exports = async function(query = {}) {
 
             sql += ' ORDER BY cs.last_modified_time DESC;';
 
+            const allSummariesSql = "SELECT conversation_id, REPLACE(COALESCE(workspace_uris, ''), '|', ' ') FROM conversation_summaries;";
             const subagentSql = `
-                SELECT cs.workspace_uris, COUNT(*) as cnt
+                SELECT
+                    cs.conversation_id,
+                    REPLACE(COALESCE(cs.workspace_uris, ''), '|', ' '),
+                    COALESCE(cs.parent_conversation_id, ''),
+                    COALESCE(cs.status, ''),
+                    COALESCE(CAST(cs.not_fully_idle AS TEXT), '0')
                 FROM conversation_summaries cs
-                WHERE (cs.source = 'CORTEX_TRAJECTORY_SOURCE_CLI' OR cs.nesting_depth > 0 OR (cs.parent_conversation_id IS NOT NULL AND parent_conversation_id != ''))
-                GROUP BY cs.workspace_uris;
+                WHERE (cs.nesting_depth > 0 OR (cs.parent_conversation_id IS NOT NULL AND cs.parent_conversation_id != ''));
             `;
 
-            const convDirsToScan = [
-                path.join(workspaceRoot, 'conversations'),
-                process.env.AGY_CLI_CONVERSATIONS_DIR || path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations')
-            ];
+            const ideConvDir = path.join(workspaceRoot, 'conversations');
+            const cliConvDir = process.env.AGY_CLI_CONVERSATIONS_DIR || path.join(cliRoot, 'conversations');
+            const ideBrainDir = path.join(workspaceRoot, 'brain');
+            const cliBrainDir = path.join(cliRoot, 'brain');
+            const hasCliDb = fs.existsSync(cliDbPath);
 
             // Run SQLite queries + IDE/CLI directory scans + archive_index.json read concurrently
-            const [output, allIdsRaw, subagentOutput, convScanResults, archiveIndex] = await Promise.all([
+            const [
+                output,
+                allSummariesRaw,
+                subagentOutput,
+                cliAllSummariesRaw,
+                cliSubagentOutput,
+                ideConvRes,
+                cliConvRes,
+                ideBrainRes,
+                cliBrainRes,
+                archiveIndex
+            ] = await Promise.all([
                 runSqliteAsync(dbPath, sql).then(r => (r.stdout || '').trim()),
-                runSqliteAsync(dbPath, 'SELECT conversation_id FROM conversation_summaries;')
+                runSqliteAsync(dbPath, allSummariesSql)
                     .then(r => (r.stdout || '').trim())
                     .catch(() => ''),
                 runSqliteAsync(dbPath, subagentSql)
                     .then(r => (r.stdout || '').trim())
                     .catch(() => ''),
-                Promise.all(convDirsToScan.map(async (cDir) => {
-                    try {
-                        const fnames = await fs.promises.readdir(cDir);
-                        return { ok: true, fnames };
-                    } catch (e) {
-                        return { ok: false, fnames: [] };
-                    }
-                })),
+                hasCliDb
+                    ? runSqliteAsync(cliDbPath, allSummariesSql)
+                        .then(r => (r.stdout || '').trim())
+                        .catch(() => '')
+                    : Promise.resolve(''),
+                hasCliDb
+                    ? runSqliteAsync(cliDbPath, subagentSql)
+                        .then(r => (r.stdout || '').trim())
+                        .catch(() => '')
+                    : Promise.resolve(''),
+                scanConversationsDir(ideConvDir),
+                scanConversationsDir(cliConvDir),
+                scanBrainDir(ideBrainDir),
+                scanBrainDir(cliBrainDir),
                 fs.promises.readFile(archivesIndexPath, 'utf-8')
                     .then(raw => {
                         const parsed = JSON.parse(raw);
@@ -355,28 +665,19 @@ module.exports = async function(query = {}) {
                     .catch(() => null)
             ]);
 
-            // Complete set of UUIDs present in conversation_summaries to distinguish cold-purged items
-            const allDbUuidSet = new Set();
-            if (allIdsRaw) {
-                for (const rawId of allIdsRaw.split(/\r?\n/)) {
-                    const cleanId = rawId.trim();
-                    if (cleanId) allDbUuidSet.add(cleanId.toLowerCase());
-                }
-            }
+            const { uuidSet: allDbUuidSet, projectMap: allSummaryProjectMap } = parseSummariesProjectOutput(allSummariesRaw);
+            const { uuidSet: cliAllDbUuidSet, projectMap: cliSummaryProjectMap } = parseSummariesProjectOutput(cliAllSummariesRaw);
 
-            // Collect local conversation trajectory UUIDs across IDE & CLI directories (never touching .db mtime)
-            const localConvSet = new Set();
-            let convDirScanned = false;
-            for (const dirRes of convScanResults) {
-                if (!dirRes.ok) continue;
-                convDirScanned = true;
-                for (const fname of dirRes.fnames) {
-                    if (fname.endsWith('.db') || fname.endsWith('.pb')) {
-                        const stem = fname.slice(0, -3).toLowerCase();
-                        if (isValidUuid(stem)) localConvSet.add(stem);
-                    }
-                }
-            }
+            // Keep localIdeConvSet and localCliConvSet distinct while forming their union for main hasLocalData checks
+            const localIdeConvSet = ideConvRes.convSet;
+            const localCliConvSet = cliConvRes.convSet;
+            const ideBrainSet = ideBrainRes.brainSet;
+            const cliBrainSet = cliBrainRes.brainSet;
+            const localConvSet = new Set([...localIdeConvSet, ...localCliConvSet]);
+            const convDirScanned = ideConvRes.ok || cliConvRes.ok;
+
+            // Keep an immutable snapshot of IDE DB UUIDs before cold-archive filtering mutates allDbUuidSet
+            const indexedIdeUuidSnapshot = new Set(allDbUuidSet);
 
             const projectMap = new Map();
             const allItems = [];
@@ -494,16 +795,127 @@ module.exports = async function(query = {}) {
                 }
             }
 
-            if (allItems.length === 0) {
-                return {
-                    success: true,
-                    total: 0,
-                    totalColdArchived: 0,
-                    totalSubagents: 0,
-                    groupBy,
-                    groups: [],
-                    items: []
-                };
+            // === Single-Source-of-Truth Subagent Counting (IDE + CLI, Physical Verification + Unindexed .db) ===
+            const verifiedSubagents = new Map();
+            const ghostSubagentSet = new Set();
+
+            const resolveSubagentProject = (ownUris, parentId, rootId, preferCliFirst = false) => {
+                const ownProj = extractProjectNameOrNull(ownUris);
+                if (ownProj) return ownProj;
+                const firstMap = preferCliFirst ? cliSummaryProjectMap : allSummaryProjectMap;
+                const secondMap = preferCliFirst ? allSummaryProjectMap : cliSummaryProjectMap;
+                if (parentId) {
+                    const p = firstMap.get(parentId) || secondMap.get(parentId);
+                    if (p) return p;
+                }
+                if (rootId) {
+                    const r = firstMap.get(rootId) || secondMap.get(rootId);
+                    if (r) return r;
+                }
+                return 'General';
+            };
+
+            const upsertVerifiedSubagent = (cid, entry) => {
+                const existing = verifiedSubagents.get(cid);
+                if (!existing) {
+                    verifiedSubagents.set(cid, entry);
+                } else {
+                    existing.isRunning = existing.isRunning || entry.isRunning;
+                    existing.isCli = existing.isCli || entry.isCli;
+                    if (existing.project === 'General' && entry.project && entry.project !== 'General') {
+                        existing.project = entry.project;
+                    }
+                }
+            };
+
+            const idePhysicallyCheckable = ideConvRes.ok || ideConvRes.missing || ideBrainRes.ok || ideBrainRes.missing;
+            const cliPhysicallyCheckable = cliConvRes.ok || cliConvRes.missing || cliBrainRes.ok || cliBrainRes.missing;
+
+            // 1. IDE SQLite subagent rows
+            for (const row of parseSubagentDetailRows(subagentOutput)) {
+                const hasIdePhysical = localIdeConvSet.has(row.id) || ideBrainSet.has(row.id);
+                const hasCliPhysical = localCliConvSet.has(row.id) || cliBrainSet.has(row.id);
+                if (idePhysicallyCheckable && !row.isRunning && !hasIdePhysical && !hasCliPhysical) {
+                    ghostSubagentSet.add(row.id);
+                    continue;
+                }
+                const project = resolveSubagentProject(row.uris, row.parentId, null, false);
+                upsertVerifiedSubagent(row.id, {
+                    id: row.id,
+                    project,
+                    isRunning: row.isRunning,
+                    isCli: !hasIdePhysical && hasCliPhysical
+                });
+            }
+
+            // 2. CLI SQLite subagent rows
+            for (const row of parseSubagentDetailRows(cliSubagentOutput)) {
+                const hasCliPhysical = localCliConvSet.has(row.id) || cliBrainSet.has(row.id);
+                if (cliPhysicallyCheckable && !row.isRunning && !hasCliPhysical) {
+                    if (!verifiedSubagents.has(row.id)) {
+                        ghostSubagentSet.add(row.id);
+                    }
+                    continue;
+                }
+                ghostSubagentSet.delete(row.id);
+                const project = resolveSubagentProject(row.uris, row.parentId, null, true);
+                upsertVerifiedSubagent(row.id, {
+                    id: row.id,
+                    project,
+                    isRunning: row.isRunning,
+                    isCli: true
+                });
+            }
+
+            // 3. Unindexed disk-only .db files across IDE and CLI (strictly read-only immutable=1)
+            const unindexedCandidates = [];
+            for (const [cid, dbFilePath] of ideConvRes.dbFileMap.entries()) {
+                if (!indexedIdeUuidSnapshot.has(cid) && !verifiedSubagents.has(cid)) {
+                    unindexedCandidates.push({ cid, dbFilePath, isCli: false });
+                }
+            }
+            for (const [cid, dbFilePath] of cliConvRes.dbFileMap.entries()) {
+                if (!cliAllDbUuidSet.has(cid) && !verifiedSubagents.has(cid)) {
+                    unindexedCandidates.push({ cid, dbFilePath, isCli: true });
+                }
+            }
+
+            if (unindexedCandidates.length > 0) {
+                const inspected = await mapWithConcurrency(unindexedCandidates, 8, async (cand) => {
+                    const meta = await inspectTrajectoryDbMeta(cand.dbFilePath);
+                    return { ...cand, meta };
+                });
+                for (const item of inspected) {
+                    if (item.meta && item.meta.isSubagent) {
+                        ghostSubagentSet.delete(item.cid);
+                        const project = resolveSubagentProject(null, item.meta.parentId, item.meta.rootId, item.isCli);
+                        upsertVerifiedSubagent(item.cid, {
+                            id: item.cid,
+                            project,
+                            isRunning: false,
+                            isCli: item.isCli
+                        });
+                    }
+                }
+            }
+
+            // Aggregate per-project counts & running counts from verifiedSubagents
+            const subagentCountsByProject = new Map();
+            const runningSubagentCountsByProject = new Map();
+            let totalVerifiedSubagents = 0;
+            let globalRunningSubagents = 0;
+            let globalCliSubagents = 0;
+
+            for (const sub of verifiedSubagents.values()) {
+                totalVerifiedSubagents++;
+                subagentCountsByProject.set(sub.project, (subagentCountsByProject.get(sub.project) || 0) + 1);
+                if (sub.isRunning) {
+                    globalRunningSubagents++;
+                    runningSubagentCountsByProject.set(sub.project, (runningSubagentCountsByProject.get(sub.project) || 0) + 1);
+                }
+                if (sub.isCli) {
+                    globalCliSubagents++;
+                }
             }
 
             // Sort merged items & project groups chronologically descending by lastModTime
@@ -515,35 +927,55 @@ module.exports = async function(query = {}) {
                 }
             }
 
-            // 统计各项目的 Subagent / CLI 自动化任务会话数量
-            let totalSubagentsCount = 0;
-            const subagentCountsByProject = new Map();
-            if (subagentOutput) {
-                for (const row of subagentOutput.split(/\r?\n/)) {
-                    if (!row.trim()) continue;
-                    const [uris, cntStr] = row.split('|');
-                    const pName = extractProjectName(uris);
-                    const cnt = parseInt(cntStr, 10) || 0;
-                    subagentCountsByProject.set(pName, (subagentCountsByProject.get(pName) || 0) + cnt);
-                    totalSubagentsCount += cnt;
-                }
-            }
-
             const groups = Array.from(projectMap.values())
                 .map(g => ({
                     project: g.project,
                     count: g.conversations.length,
                     subagentCount: subagentCountsByProject.get(g.project) || 0,
+                    runningSubagentCount: runningSubagentCountsByProject.get(g.project) || 0,
                     latestTime: g.latestTime,
                     conversations: g.conversations
                 }))
                 .sort((a, b) => String(b.latestTime || '').localeCompare(String(a.latestTime || '')));
 
+            const visibleSubagents = groups.reduce((sum, g) => sum + g.subagentCount, 0);
+            const isFiltered = Boolean(search) || filter !== 'all';
+
+            let totalSubagents;
+            let unattachedSubagents;
+            let runningSubagents;
+            let cliSubagents;
+
+            if (isFiltered) {
+                const visibleProjectSet = new Set(groups.map(g => g.project));
+                totalSubagents = visibleSubagents;
+                unattachedSubagents = 0;
+                runningSubagents = groups.reduce((sum, g) => sum + g.runningSubagentCount, 0);
+                cliSubagents = 0;
+                for (const sub of verifiedSubagents.values()) {
+                    if (sub.isCli && visibleProjectSet.has(sub.project)) {
+                        cliSubagents++;
+                    }
+                }
+            } else {
+                totalSubagents = totalVerifiedSubagents;
+                unattachedSubagents = Math.max(0, totalVerifiedSubagents - visibleSubagents);
+                runningSubagents = globalRunningSubagents;
+                cliSubagents = globalCliSubagents;
+            }
+
+            const ghostSubagents = ghostSubagentSet.size;
+
             return {
                 success: true,
                 total: totalCount,
                 totalColdArchived,
-                totalSubagents: totalSubagentsCount,
+                totalSubagents,
+                visibleSubagents,
+                unattachedSubagents,
+                runningSubagents,
+                cliSubagents,
+                ghostSubagents,
                 groupBy,
                 groups,
                 items: allItems
@@ -735,37 +1167,95 @@ module.exports = async function(query = {}) {
         }
     }
 
+    /*
+     * [Bug Fix Document - Task 108]
+     * 1. Problem: Previously, `action === 'clean_subagents'` executed a premature local SQLite
+     *    `DELETE FROM conversation_summaries` (also wrongly matching CLI main sessions via
+     *    `source = 'CORTEX_TRAJECTORY_SOURCE_CLI'`) BEFORE invoking `clean_subagents.py`. This caused
+     *    recent subagents with stale SQLite timestamps (but fresh disk `brain/` mtimes) to lose their
+     *    SQLite rows while surviving on disk, making them invisible to subsequent `list` counts.
+     * 2. Method:
+     *    - Remove the premature local SQLite DELETE entirely and delegate atomic disk + SQLite + ghost
+     *      + orphan-aux cleanup across IDE & CLI roots to `clean_subagents.py --json` FIRST, passing
+     *      `env: process.env`, `--min-age-hours`, `--antigravity-dir`, `--cli-dir`, and optional valid
+     *      `--exclude`.
+     *    - Parse the script's structured JSON stdout into `summary` (falling back gracefully if non-JSON).
+     *    - Restrict optional PVE remote SQLite cleanup strictly to true subagents (`nesting_depth > 0`
+     *      or non-empty `parent_conversation_id`) — never deleting CLI main sessions.
+     * 3. Caveat:
+     *    - `process.env.AGY_CLEAN_SUBAGENTS_SCRIPT` takes highest priority for isolated testing; ensure
+     *      production environments do not leave a stale override pointing to an outdated script.
+     */
     if (action === 'clean_subagents') {
         try {
-            // 时间过滤与运行保护：
-            // 1. 支持按时间过滤 (默认保留最近 1.0 小时内活跃的 subagent)
-            // 2. 处于非空闲状态 (not_fully_idle = '1' 或 status = 'CASCADE_RUN_STATUS_RUNNING') 的子代理一律强制保护不删除
             const minAgeHours = (query.minAgeHours !== undefined && query.minAgeHours !== null && !isNaN(parseFloat(query.minAgeHours)))
                 ? parseFloat(query.minAgeHours)
                 : 1.0;
-            const minutesOffset = Math.max(0, Math.round(minAgeHours * 60));
+            const normalizedMinAge = minAgeHours > 0 ? minAgeHours : 0;
+            const minutesOffset = Math.max(0, Math.round(normalizedMinAge * 60));
 
-            const timeCondition = minAgeHours > 0
-                ? `AND datetime(last_modified_time) < datetime('now', '-${minutesOffset} minutes') AND (not_fully_idle IS NULL OR not_fully_idle != '1') AND (status IS NULL OR status != 'CASCADE_RUN_STATUS_RUNNING')`
-                : `AND (not_fully_idle IS NULL OR not_fully_idle != '1') AND (status IS NULL OR status != 'CASCADE_RUN_STATUS_RUNNING')`;
+            // 1. Run authoritative disk + SQLite cleanup script FIRST (IDE + CLI + ghost + orphan aux)
+            const candidatePaths = [
+                process.env.AGY_CLEAN_SUBAGENTS_SCRIPT,
+                path.join(__dirname, '../scripts/clean_subagents.py'),
+                path.join(__dirname, 'scripts/clean_subagents.py'),
+                path.join(os.homedir(), '.gemini/config/scripts/clean_subagents.py')
+            ].filter(Boolean);
+            const scriptPath = candidatePaths.find(p => fs.existsSync(p));
 
-            // 1. 同步从本地 SQLite 数据库移除过期且非活跃的 subagent / CLI 自动化任务记录
-            const deleteSubagentsSql = `
-                DELETE FROM conversation_summaries 
-                WHERE (source = 'CORTEX_TRAJECTORY_SOURCE_CLI' OR nesting_depth > 0 OR (parent_conversation_id IS NOT NULL AND parent_conversation_id != ''))
-                ${timeCondition};
-                DELETE FROM conversations_fts WHERE conversation_id NOT IN (SELECT conversation_id FROM conversation_summaries);
-            `;
-            execSync(`sqlite3 "${dbPath}" "${deleteSubagentsSql}"`, { stdio: ['pipe', 'pipe', 'ignore'] });
+            let stdout = '';
+            let summary = null;
+            if (scriptPath) {
+                const scriptArgs = [
+                    scriptPath,
+                    '--min-age-hours', String(normalizedMinAge),
+                    '--antigravity-dir', workspaceRoot,
+                    '--cli-dir', cliRoot,
+                    '--json'
+                ];
+                const excludeRaw = query.exclude ? String(query.exclude).trim() : '';
+                if (excludeRaw && isValidUuid(excludeRaw)) {
+                    scriptArgs.push('--exclude', excludeRaw);
+                }
 
-            // 2. 同步清理 PVE 远程服务器上的过期数据库记录，避免 Mutagen 双向同步将其重新拉回 Mac
+                try {
+                    stdout = execFileSync('python3', scriptArgs, {
+                        encoding: 'utf-8',
+                        env: process.env,
+                        stdio: ['pipe', 'pipe', 'pipe'],
+                        timeout: 30000
+                    });
+                } catch (scriptErr) {
+                    stdout = (scriptErr && scriptErr.stdout) ? String(scriptErr.stdout) : (scriptErr ? scriptErr.message : '');
+                }
+
+                const trimmedOut = (stdout || '').trim();
+                if (trimmedOut) {
+                    try {
+                        summary = JSON.parse(trimmedOut);
+                    } catch (parseErr) {
+                        const lines = trimmedOut.split(/\r?\n/).reverse();
+                        for (const line of lines) {
+                            const t = line.trim();
+                            if (t.startsWith('{') && t.endsWith('}')) {
+                                try {
+                                    summary = JSON.parse(t);
+                                    break;
+                                } catch (innerErr) {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Sync cleanup of expired true subagent rows on PVE remote server (never CLI main sessions)
             if (process.env.AGY_SKIP_REMOTE_SYNC !== '1') {
                 try {
                     const antigravityHost = process.env.AGY_ANTIGRAVITY_HOST || 'Antigravity';
-                    const pveCondition = minAgeHours > 0
+                    const pveCondition = normalizedMinAge > 0
                         ? `AND datetime(last_modified_time) < datetime(\\'now\\', \\'-${minutesOffset} minutes\\') AND (not_fully_idle IS NULL OR not_fully_idle != \\'1\\') AND (status IS NULL OR status != \\'CASCADE_RUN_STATUS_RUNNING\\')`
                         : `AND (not_fully_idle IS NULL OR not_fully_idle != \\'1\\') AND (status IS NULL OR status != \\'CASCADE_RUN_STATUS_RUNNING\\')`;
-                    execSync(`ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no ${antigravityHost} 'python3 -c "import sqlite3, os; conn=sqlite3.connect(os.path.expanduser(\\"~/.gemini/antigravity/conversation_summaries.db\\")); conn.execute(\\"DELETE FROM conversation_summaries WHERE (source = \\x27CORTEX_TRAJECTORY_SOURCE_CLI\\x27 OR nesting_depth > 0 OR (parent_conversation_id IS NOT NULL AND parent_conversation_id != \\x27\\x27)) ${pveCondition}\\"); conn.commit()"'`, {
+                    execSync(`ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no ${antigravityHost} 'python3 -c "import sqlite3, os; conn=sqlite3.connect(os.path.expanduser(\\"~/.gemini/antigravity/conversation_summaries.db\\")); conn.execute(\\"DELETE FROM conversation_summaries WHERE (nesting_depth > 0 OR (parent_conversation_id IS NOT NULL AND parent_conversation_id != \\x27\\x27)) ${pveCondition}\\"); conn.execute(\\"DELETE FROM conversations_fts WHERE conversation_id NOT IN (SELECT conversation_id FROM conversation_summaries)\\"); conn.commit()"'`, {
                         stdio: ['ignore', 'ignore', 'ignore'],
                         timeout: 5000
                     });
@@ -774,34 +1264,17 @@ module.exports = async function(query = {}) {
                 }
             }
 
-            // 3. 运行本地 subagent 文件物理清理脚本 (优先使用内置 scripts/ 目录，降级回退全局配置)
-            const candidatePaths = [
-                path.join(__dirname, '../scripts/clean_subagents.py'),
-                path.join(__dirname, 'scripts/clean_subagents.py'),
-                path.join(os.homedir(), '.gemini/config/scripts/clean_subagents.py')
-            ];
-            const scriptPath = candidatePaths.find(p => fs.existsSync(p));
-            let stdout = '';
-            if (scriptPath) {
-                const minAgeArg = minAgeHours > 0 ? `--min-age-hours ${minAgeHours}` : '--min-age-hours 0';
-                const excludeArg = query.exclude ? `--exclude "${query.exclude}"` : '';
-                try {
-                    stdout = execSync(`python3 "${scriptPath}" ${minAgeArg} ${excludeArg}`, {
-                        encoding: 'utf-8',
-                        stdio: ['pipe', 'pipe', 'pipe'],
-                        timeout: 30000
-                    });
-                } catch (scriptErr) {
-                    stdout = scriptErr.stdout || scriptErr.message;
-                }
-            }
+            const message = summary
+                ? `Cleaned ${summary.deletedTargets || 0} subagent(s), ${summary.deletedGhostSqliteRows || 0} ghost row(s), ${summary.deletedOrphanAuxFiles || 0} orphan aux file(s) (protected: ${summary.protectedRunning || 0} running, ${summary.protectedRecent || 0} recent)`
+                : `Subagents older than ${normalizedMinAge}h cleaned (recent and active subagents protected)`;
 
             return {
                 success: true,
                 action: 'clean_subagents',
-                minAgeHours,
+                minAgeHours: normalizedMinAge,
+                summary,
                 stdout,
-                message: `Subagents older than ${minAgeHours}h successfully cleaned on Mac and PVE (recent and active subagents protected)`
+                message
             };
         } catch (err) {
             return { success: false, error: err.message };

@@ -492,25 +492,68 @@ function ensureHistoryContainer() {
         });
     }
 
-    // 绑定一键清理过期子代理按钮 (保护最近 1 小时活跃子代理)
+    // 绑定一键清理过期子代理按钮 (保护最近 1 小时活跃子代理与当前对话)
     const cleanSubagentsBtn = historyContainer.querySelector('#leviosa-clean-subagents-btn');
     const cleanSubagentsLabel = historyContainer.querySelector('#leviosa-clean-subagents-label');
     if (cleanSubagentsBtn) {
+        const defaultCleanTitle = cleanSubagentsBtn.title || '清理 1 小时以前的子代理（最近活跃及运行中的子代理将安全保留）';
         cleanSubagentsBtn.addEventListener('click', async () => {
             const confirmed = window.confirm('确定要清理 1 小时以前的后台 Subagent 孤儿目录与记录吗？\n（最近 1 小时内活跃或正在运行的子代理将安全保留）');
             if (!confirmed) return;
 
             cleanSubagentsBtn.disabled = true;
             cleanSubagentsLabel.textContent = 'Cleaning...';
+
+            const pathMatch = window.location.pathname.match(/\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+            const currUuid = pathMatch ? pathMatch[1] : '';
+            const excludeParam = currUuid ? `&exclude=${encodeURIComponent(currUuid)}` : '';
+
             try {
-                const res = await fetch(`${API_BASE}?action=clean_subagents&minAgeHours=1.0&nocache=1`);
+                const res = await fetch(`${API_BASE}?action=clean_subagents&minAgeHours=1.0&nocache=1${excludeParam}`);
                 const data = await res.json();
                 if (data.success) {
-                    cleanSubagentsLabel.textContent = 'Cleaned!';
+                    const summary = data.summary && typeof data.summary === 'object' ? data.summary : null;
+                    let resetDelayMs = 1500;
+                    if (summary) {
+                        const deletedTargets = Number(summary.deletedTargets || 0);
+                        const deletedGhost = Number(summary.deletedGhostSqliteRows || 0);
+                        const deletedOrphanAux = Number(summary.deletedOrphanAuxFiles || 0);
+                        const protectedRunning = Number(summary.protectedRunning || 0);
+                        const protectedRecent = Number(summary.protectedRecent || 0);
+                        const protectedTotal = protectedRunning + protectedRecent;
+                        const freedMb = (Number(summary.freedBytes || 0) / (1024 * 1024)).toFixed(2);
+
+                        const detailParts = [
+                            `Cleaned ${deletedTargets} subagents`,
+                            `${deletedGhost} ghost rows`,
+                            `${deletedOrphanAux} orphan aux`,
+                            `${freedMb} MB freed`
+                        ];
+                        if (protectedTotal > 0) {
+                            detailParts.push(`protected: ${protectedTotal} (${protectedRunning} running, ${protectedRecent} recent)`);
+                        }
+                        cleanSubagentsBtn.title = `${detailParts.join(' · ')}\n${defaultCleanTitle}`;
+
+                        if (deletedTargets > 0 || deletedOrphanAux > 0 || deletedGhost > 0) {
+                            const cleanedCount = deletedTargets + deletedGhost;
+                            cleanSubagentsLabel.textContent = cleanedCount > 0
+                                ? `Cleaned ${cleanedCount}`
+                                : `Cleaned ${deletedOrphanAux} aux`;
+                            resetDelayMs = 2000;
+                        } else if (protectedTotal > 0) {
+                            cleanSubagentsLabel.textContent = `0 cleanable (${protectedTotal} protected)`;
+                            resetDelayMs = 2500;
+                        } else {
+                            cleanSubagentsLabel.textContent = 'Cleaned!';
+                        }
+                    } else {
+                        cleanSubagentsLabel.textContent = 'Cleaned!';
+                    }
+
                     setTimeout(() => {
                         cleanSubagentsLabel.textContent = 'Clean Subagents';
                         cleanSubagentsBtn.disabled = false;
-                    }, 1500);
+                    }, resetDelayMs);
                     await fetchAndRenderHistory();
                 } else {
                     alert('清理失败: ' + (data.error || '未知错误'));
@@ -636,7 +679,22 @@ function renderHistoryList(data) {
     const displayTotal = currentFilter === 'archived' ? data.total : totalActive;
     const totalSubagents = data.totalSubagents || 0;
     const totalCold = data.totalColdArchived || 0;
-    counterEl.innerHTML = `Total: <strong class="text-foreground">${displayTotal}</strong> conversations${totalCold > 0 ? ` <span class="text-muted-foreground/80 font-normal">(+${totalCold} cold)</span>` : ''}${totalSubagents > 0 ? ` <span class="text-muted-foreground/80 font-normal">(+${totalSubagents} subagents)</span>` : ''} (${data.groups.length} projects)`;
+    const runningSubagents = data.runningSubagents || 0;
+    const cliSubagents = data.cliSubagents || 0;
+    const unattachedSubagents = data.unattachedSubagents || 0;
+    const ghostSubagents = data.ghostSubagents || 0;
+    const subagentTooltipParts = [];
+    if (runningSubagents > 0) subagentTooltipParts.push(`${runningSubagents} running`);
+    if (cliSubagents > 0) subagentTooltipParts.push(`${cliSubagents} CLI`);
+    if (unattachedSubagents > 0) subagentTooltipParts.push(`${unattachedSubagents} unattached`);
+    if (ghostSubagents > 0) subagentTooltipParts.push(`${ghostSubagents} ghost rows excluded`);
+    const subagentTooltip = subagentTooltipParts.length > 0
+        ? `Verified subagents: ${totalSubagents} (${subagentTooltipParts.join(', ')})`
+        : `Verified subagents: ${totalSubagents}`;
+    counterEl.title = ghostSubagents > 0 && totalSubagents === 0
+        ? `${ghostSubagents} ghost subagent SQLite row(s) excluded`
+        : '';
+    counterEl.innerHTML = `Total: <strong class="text-foreground">${displayTotal}</strong> conversations${totalCold > 0 ? ` <span class="text-muted-foreground/80 font-normal">(+${totalCold} cold)</span>` : ''}${totalSubagents > 0 ? ` <span class="text-muted-foreground/80 font-normal" title="${escapeHtml(subagentTooltip)}">(+${totalSubagents} subagents)</span>` : ''} (${data.groups.length} projects)`;
 
     if (data.total === 0) {
         listEl.innerHTML = `
@@ -701,7 +759,7 @@ function renderHistoryList(data) {
                         <div class="flex items-center gap-1.5 shrink-0">
                             <span class="text-xs px-2 py-0.5 rounded-full bg-muted text-muted-foreground font-medium">${badgeCount}</span>
                             ${group.subagentCount > 0 ? `
-                                <span class="text-[11px] px-1.5 py-0.5 rounded-full bg-secondary/80 text-muted-foreground/80 font-normal" title="${group.subagentCount} background subagent tasks">
+                                <span class="text-[11px] px-1.5 py-0.5 rounded-full bg-secondary/80 text-muted-foreground/80 font-normal" title="${escapeHtml(group.runningSubagentCount > 0 ? `${group.subagentCount} background subagent tasks (${group.runningSubagentCount} running)` : `${group.subagentCount} background subagent tasks`)}">
                                     +${group.subagentCount} subagents
                                 </span>
                             ` : ''}

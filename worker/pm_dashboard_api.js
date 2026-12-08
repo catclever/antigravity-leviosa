@@ -11,7 +11,13 @@ const NON_ACTIVE_TASK_STATES = new Set([
 
 function normalizeSessionUuid(raw) {
     if (raw === undefined || raw === null) return null;
-    const cleaned = String(raw).trim().replace(/^['"]|['"]$/g, '').trim();
+    const cleaned = String(raw)
+        .trim()
+        .replace(/^['"]|['"]$/g, '')
+        .trim()
+        .replace(/^conversation:\/\//i, '')
+        .replace(/\/+$/, '')
+        .trim();
     if (!cleaned || cleaned.toLowerCase() === 'null' || cleaned === '~') {
         return null;
     }
@@ -97,6 +103,7 @@ module.exports = async function(query) {
     // 解析真实的项目目录 (包含模糊匹配 taichi_launcher -> taichi 的逻辑，并支持测试沙盒环境变量覆盖)
     const projectsRoot = process.env.AGY_PROJECTS_ROOT || path.join(os.homedir(), '.gemini/Projects');
     const workspaceRoot = process.env.AGY_WORKSPACE_ROOT || path.join(os.homedir(), '.gemini/antigravity');
+    const cliRoot = process.env.AGY_CLI_ROOT || path.join(os.homedir(), '.gemini', 'antigravity-cli');
     const archivesIndexPath = process.env.AGY_ARCHIVES_INDEX || path.join(__dirname, '..', 'web', 'archives', 'archive_index.json');
     const tmpDir = process.env.AGY_TMP_DIR || '/tmp';
     const skipRemoteSync = process.env.AGY_SKIP_REMOTE_SYNC === '1';
@@ -194,13 +201,87 @@ module.exports = async function(query) {
             }
         }
 
-        // 单次读取冷备归档索引 archive_index.json
-        let archiveIndex = {};
+        /*
+         * Cold-Restore State Lag & Mixed-Case Archive Index Fix:
+         * 1. Problem:
+         *    - After `handleRestore` rehydrates SQLite (`conversation_summaries.db`) and restores
+         *      `.db` / `.pb` trajectory files on disk, `archive_index.json` retains the historical
+         *      `deepArchive` metadata object (with `restoredAt` and `localEvicted: false`). Previously,
+         *      checking `Boolean(archiveEntry && archiveEntry.deepArchive)` alone caused restored
+         *      sessions to stay marked as `deepArchived: true`.
+         *    - Conversely, Antigravity's `PruneAll` or incomplete cleanup can leave ghost rows in
+         *      `conversation_summaries.db` even after local trajectory files were evicted during deep
+         *      archiving.
+         *    - Additionally, `archive_index.json` may contain mixed-case UUID keys while `t.session`
+         *      is lowercased by `normalizeSessionUuid`.
+         * 2. Method / Logic:
+         *    - Scan both `workspaceRoot/conversations` (`.db` and `.pb`) and `cliRoot/conversations`
+         *      (`.db` only) purely with `fs.readdirSync` into a lowercased `localConvSet`, tracking
+         *      `convDirScanned = true` if either directory existed and was scanned cleanly.
+         *    - Build a lowercased `archiveIndexLowerMap` from `archive_index.json` so mixed-case UUID
+         *      keys resolve reliably.
+         *    - Compute `isRestoredOrLive = Boolean(dbRow) && hasLocalData` so only sessions present in
+         *      both SQLite and local disk storage clear `deepArchived` (`hasDeepRecord && !isRestoredOrLive`),
+         *      while ghost SQLite rows for deep-archived sessions are flagged `existsInDb: false`.
+         * 3. Caveats:
+         *    - NEVER open individual conversation `.db` files with `sqlite3` or `mode=ro` without
+         *      `immutable=1`, as doing so touches `-shm` mtimes and breaks `PruneAll` / age-based
+         *      cleanup heuristics. Directory scanning via `fs.readdirSync` avoids touching any `.db`.
+         *    - When neither conversations directory exists (`convDirScanned === false`), `hasLocalData`
+         *      falls back to `true` so `dbRow` presence governs live state without false cold-marks.
+         */
+        const localConvSet = new Set();
+        let convDirScanned = false;
+
+        const ideConvDir = path.join(workspaceRoot, 'conversations');
+        if (fs.existsSync(ideConvDir)) {
+            try {
+                const ideFiles = fs.readdirSync(ideConvDir);
+                convDirScanned = true;
+                for (const fname of ideFiles) {
+                    const lowerName = fname.toLowerCase();
+                    if (lowerName.endsWith('.db') || lowerName.endsWith('.pb')) {
+                        const stem = lowerName.slice(0, -3);
+                        if (UUID_REGEX.test(stem)) {
+                            localConvSet.add(stem);
+                        }
+                    }
+                }
+            } catch (e) {
+                // Non-fatal directory scan failure
+            }
+        }
+
+        const cliConvDir = path.join(cliRoot, 'conversations');
+        if (fs.existsSync(cliConvDir)) {
+            try {
+                const cliFiles = fs.readdirSync(cliConvDir);
+                convDirScanned = true;
+                for (const fname of cliFiles) {
+                    const lowerName = fname.toLowerCase();
+                    if (lowerName.endsWith('.db')) {
+                        const stem = lowerName.slice(0, -3);
+                        if (UUID_REGEX.test(stem)) {
+                            localConvSet.add(stem);
+                        }
+                    }
+                }
+            } catch (e) {
+                // Non-fatal CLI directory scan failure
+            }
+        }
+
+        // 单次读取冷备归档索引 archive_index.json 并构建小写 UUID 查找表
+        const archiveIndexLowerMap = new Map();
         if (fs.existsSync(archivesIndexPath)) {
             try {
                 const parsedIdx = JSON.parse(fs.readFileSync(archivesIndexPath, 'utf-8'));
                 if (parsedIdx && typeof parsedIdx === 'object') {
-                    archiveIndex = parsedIdx;
+                    for (const [uuidKey, entry] of Object.entries(parsedIdx)) {
+                        if (uuidKey) {
+                            archiveIndexLowerMap.set(String(uuidKey).trim().toLowerCase(), entry);
+                        }
+                    }
                 }
             } catch (e) {
                 // Ignore malformed archive index
@@ -212,14 +293,21 @@ module.exports = async function(query) {
                 return { ...t, sessionInfo: null };
             }
             const dbRow = dbSessionMap.get(t.session) || null;
-            const archiveEntry = archiveIndex[t.session] || null;
+            const archiveEntry = archiveIndexLowerMap.get(t.session) || null;
+            const hasDeepRecord = Boolean(archiveEntry && archiveEntry.deepArchive);
+            const hasLocalData = !convDirScanned || localConvSet.has(t.session);
+            const isRestoredOrLive = Boolean(dbRow) && hasLocalData;
+            const deepArchived = hasDeepRecord && !isRestoredOrLive;
+            const existsInDb = Boolean(dbRow) && (hasLocalData || !hasDeepRecord);
+            const localEvicted = deepArchived ? Boolean(archiveEntry.deepArchive.localEvicted) : false;
+
             return {
                 ...t,
                 sessionInfo: {
-                    existsInDb: Boolean(dbRow),
+                    existsInDb,
                     archived: dbRow ? String(dbRow.archived) === '1' : false,
-                    deepArchived: Boolean(archiveEntry && archiveEntry.deepArchive),
-                    localEvicted: Boolean(archiveEntry && archiveEntry.deepArchive && archiveEntry.deepArchive.localEvicted),
+                    deepArchived,
+                    localEvicted,
                     sessionTitle: (dbRow && dbRow.title) || (archiveEntry && archiveEntry.title) || null
                 }
             };

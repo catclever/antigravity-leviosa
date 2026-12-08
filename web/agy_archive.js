@@ -1231,9 +1231,8 @@ async function handleDeepClean(uuid, title, project, options = {}) {
     return summary;
 }
 
-function reconcileLocalDeepTarballsInIndex() {
-    const indexData = loadIndex();
-    if (!fs.existsSync(ARCHIVES_DIR)) return { indexData, localDeepFiles: [] };
+function scanLocalDeepTarballs() {
+    if (!fs.existsSync(ARCHIVES_DIR)) return [];
 
     const allFiles = fs.readdirSync(ARCHIVES_DIR);
     const parsedDeepFiles = [];
@@ -1265,6 +1264,14 @@ function reconcileLocalDeepTarballsInIndex() {
         if (a.uuid !== b.uuid) return a.uuid.localeCompare(b.uuid);
         return a.tsNum - b.tsNum;
     });
+
+    return parsedDeepFiles;
+}
+
+function reconcileLocalDeepTarballsInIndex() {
+    const indexData = loadIndex();
+    const parsedDeepFiles = scanLocalDeepTarballs();
+    if (parsedDeepFiles.length === 0) return { indexData, localDeepFiles: [] };
 
     let dirty = false;
     for (const item of parsedDeepFiles) {
@@ -2112,6 +2119,8 @@ async function handleLifecycle(options = {}) {
             stage2Executed,
             lockedSkipped,
             errors,
+            fallbackOffloadSpawned: false,
+            pendingLocalDeepCount: 0,
             lastAutoLifecycleAt: meta.lastAutoLifecycleAt || null
         };
         if (jsonOutput) console.log(JSON.stringify(emptyRes));
@@ -2270,7 +2279,7 @@ async function handleLifecycle(options = {}) {
             try {
                 const summary = await handleDeepClean(cand.uuid, cand.title, cand.project, {
                     purgeParent: true,
-                    noAutoOffload,
+                    noAutoOffload: true,
                     json: false,
                     quiet: true,
                     throwOnError: true
@@ -2293,6 +2302,53 @@ async function handleLifecycle(options = {}) {
         }
     }
 
+    /*
+     * [Bug Fix & Feature Document - Task 109]
+     * 1. Problem: Previously, `handleLifecycle` relied solely on per-UUID `handleDeepClean` auto-offload
+     *    spawns during Stage 2, which could spawn competing `offload <uuid>` processes racing on
+     *    `archive_index.json` and PVE `/mnt/pve/hdd-storage/UploadCache`. Additionally, pre-existing
+     *    local un-evicted `*_deep_*.tar.gz` archives (from failed uploads or `--no-auto-offload` runs)
+     *    were never retried by the 24h lifecycle sweep.
+     * 2. Method:
+     *    - Suppress per-UUID auto-offload inside Stage 2 (`noAutoOffload: true`).
+     *    - After Stage 1 and Stage 2 finish, if `!noAutoOffload` and cloud storage is configured & enabled,
+     *      reconcile local `*_deep_*.tar.gz` archives via `reconcileLocalDeepTarballsInIndex()` (or read-only
+     *      `scanLocalDeepTarballs()` in `dryRun` mode) and spawn a single detached `offload --all` process
+     *      when `pendingLocalDeepCount > 0`.
+     * 3. Caveat:
+     *    - Never call `reconcileLocalDeepTarballsInIndex()` during `dryRun` because it persists changes to
+     *      `archive_index.json`; keep `dryRun` strictly read-only.
+     *    - When `noAutoOffload` is true or cloud storage is disabled/unconfigured, skip reconciliation and
+     *      spawning so local-only and `--no-auto-offload` modes remain strictly local.
+     */
+    let fallbackOffloadSpawned = false;
+    let pendingLocalDeepCount = 0;
+    if (!noAutoOffload) {
+        const storageConfig = loadStorageConfig();
+        if (storageConfig.enabled && storageConfig.rcloneDest) {
+            if (dryRun) {
+                pendingLocalDeepCount = scanLocalDeepTarballs().length;
+            } else {
+                const { localDeepFiles } = reconcileLocalDeepTarballsInIndex();
+                pendingLocalDeepCount = localDeepFiles.length;
+                if (pendingLocalDeepCount > 0) {
+                    try {
+                        const child = child_process.spawn(process.execPath, [__filename, 'offload', '--all'], {
+                            detached: true,
+                            stdio: 'ignore',
+                            env: process.env
+                        });
+                        child.unref();
+                        fallbackOffloadSpawned = true;
+                        log(`[Lifecycle] 已触发批量兜底上云卸载 (offload --all, pendingLocalDeepCount=${pendingLocalDeepCount})。`);
+                    } catch (spawnErr) {
+                        log(`[Lifecycle] 批量兜底 offload 派生警告: ${spawnErr.message}`);
+                    }
+                }
+            }
+        }
+    }
+
     let lastAutoLifecycleAt = meta.lastAutoLifecycleAt || null;
     if (!dryRun) {
         lastAutoLifecycleAt = new Date().toISOString();
@@ -2310,6 +2366,8 @@ async function handleLifecycle(options = {}) {
         stage2Executed,
         lockedSkipped,
         errors,
+        fallbackOffloadSpawned,
+        pendingLocalDeepCount,
         lastAutoLifecycleAt
     };
 
@@ -2318,7 +2376,8 @@ async function handleLifecycle(options = {}) {
     } else {
         log(
             `[Lifecycle] Complete (dryRun=${dryRun}): stage1=${dryRun ? stage1Candidates.length : stage1Executed.length}, ` +
-            `stage2=${dryRun ? stage2Candidates.length : stage2Executed.length}, lockedSkipped=${lockedSkipped.length}, errors=${errors.length}`
+            `stage2=${dryRun ? stage2Candidates.length : stage2Executed.length}, lockedSkipped=${lockedSkipped.length}, ` +
+            `pendingLocalDeep=${pendingLocalDeepCount}, fallbackOffloadSpawned=${fallbackOffloadSpawned}, errors=${errors.length}`
         );
     }
 
