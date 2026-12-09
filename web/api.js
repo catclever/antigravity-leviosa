@@ -2,9 +2,6 @@
 const L2_CACHE = new Map();
 const IN_FLIGHT_THEME = new Map();
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1小时的内部 L2 缓存
-const THEME_SESSION_CACHE_KEY = 'leviosa_theme_color_cache_v1';
-const SESSION_HIT_TTL_MS = 30 * 60 * 1000;
-const SESSION_MISS_TTL_MS = 5 * 60 * 1000;
 
 // 【注意】如果你通过 TaiChi 暴露的端口不是 9216 或者路径不同，请在这里修改！
 const API_ENDPOINT = 'http://127.0.0.1:9216/api/script/apps/com.google.antigravity/worker/antigravity_theme_sync'; 
@@ -67,27 +64,6 @@ function encodeUtf8ToBase64(text) {
     return btoa(binary);
 }
 
-function readSessionThemeCache() {
-    try {
-        if (typeof sessionStorage === 'undefined') return {};
-        const raw = sessionStorage.getItem(THEME_SESSION_CACHE_KEY);
-        if (!raw) return {};
-        const parsed = JSON.parse(raw);
-        return (parsed && typeof parsed === 'object') ? parsed : {};
-    } catch (e) {
-        return {};
-    }
-}
-
-function writeSessionThemeEntry(projectName, color, timestamp) {
-    try {
-        if (typeof sessionStorage === 'undefined') return;
-        const store = readSessionThemeCache();
-        store[projectName] = { color, timestamp };
-        sessionStorage.setItem(THEME_SESSION_CACHE_KEY, JSON.stringify(store));
-    } catch (e) {}
-}
-
 export async function fetchThemeColor(projectName) {
     if (!projectName) return null;
 
@@ -96,18 +72,6 @@ export async function fetchThemeColor(projectName) {
     // L2 缓存拦截：如果 1 小时内请求过，直接走内存，连网关都不去
     if (cached && (now - cached.timestamp < CACHE_TTL_MS)) {
         return cached.color;
-    }
-
-    // sessionStorage L2 持久化缓存（命中 30m / null-miss 5m）
-    const sessionStore = readSessionThemeCache();
-    const sessionEntry = sessionStore[projectName];
-    if (sessionEntry && typeof sessionEntry === 'object' && typeof sessionEntry.timestamp === 'number') {
-        const ttl = sessionEntry.color ? SESSION_HIT_TTL_MS : SESSION_MISS_TTL_MS;
-        if (now - sessionEntry.timestamp < ttl) {
-            const colorVal = sessionEntry.color ?? null;
-            L2_CACHE.set(projectName, { color: colorVal, timestamp: sessionEntry.timestamp });
-            return colorVal;
-        }
     }
 
     // 并发请求去重
@@ -123,11 +87,9 @@ export async function fetchThemeColor(projectName) {
 
             if (data && data.success && data.color) {
                 L2_CACHE.set(projectName, { color: data.color, timestamp: fetchedAt });
-                writeSessionThemeEntry(projectName, data.color, fetchedAt);
                 return data.color;
             } else {
                 L2_CACHE.set(projectName, { color: null, timestamp: fetchedAt });
-                writeSessionThemeEntry(projectName, null, fetchedAt);
                 return null;
             }
         } catch (err) {
