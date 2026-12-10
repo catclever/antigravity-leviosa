@@ -1,6 +1,12 @@
 // topbar_color.js
 import { fetchThemeColor, getLuminance } from './api.js';
-import { extractActiveProjectName } from './project_opener.js';
+import {
+    extractActiveProjectName,
+    resolveActiveProjectState,
+    extractProjectStateFromContainer,
+    extractTriggerRawLabel,
+    classifyProjectLabel
+} from './project_opener.js';
 
 const TOPBAR_BG_VAR = "--topbar-bg-color";
 const TOPBAR_TEXT_VAR = "--topbar-text-color";
@@ -64,108 +70,83 @@ export function findExclusivePaneScope(titlebarEl, allTitlebars) {
     return scope;
 }
 
-function extractFromTrigger(trigger) {
-    if (!trigger) return null;
-    const ariaLabel = typeof trigger.getAttribute === 'function' ? (trigger.getAttribute('aria-label') || '') : '';
-    const match = ariaLabel.match(/current:\s*(.+)$/);
-    if (match && match[1]) {
-        return match[1].trim();
+/**
+ * Resolve project attribution status ('project' | 'none' | 'unknown') scoped strictly to a single pane titlebar.
+ */
+export function resolveTitlebarProjectState(titlebarEl, allTitlebars = null) {
+    if (!titlebarEl || typeof titlebarEl.querySelector !== 'function') {
+        return { status: 'unknown', project: null };
     }
-    const span = typeof trigger.querySelector === 'function' ? trigger.querySelector('span.truncate') : null;
-    if (span && span.textContent && span.textContent.trim()) {
-        return span.textContent.trim();
+
+    const inner = extractProjectStateFromContainer(titlebarEl, { narrowToTopbarAnchor: false });
+    if (inner.status === 'project' && inner.project) {
+        return { status: 'project', project: inner.project };
     }
-    return null;
+    if (inner.status === 'loading') {
+        return { status: 'unknown', project: null };
+    }
+
+    let sawExplicitNone = Boolean(inner.sawExplicitNone);
+
+    // Check enclosing split pane's project-selector-trigger (for New Chat panes without breadcrumbs)
+    const paneRoot = typeof titlebarEl.closest === 'function' ? titlebarEl.closest('[data-pane-id], [data-tiling-pane]') : null;
+    if (paneRoot && typeof paneRoot.querySelector === 'function') {
+        const paneTrigger = paneRoot.querySelector('[data-testid="project-selector-trigger"]');
+        if (paneTrigger && typeof paneTrigger.closest === 'function' && paneTrigger.closest('[data-pane-id], [data-tiling-pane]') === paneRoot) {
+            const cls = classifyProjectLabel(extractTriggerRawLabel(paneTrigger));
+            if (cls.status === 'project') {
+                return { status: 'project', project: cls.project };
+            }
+            if (cls.status === 'loading') {
+                return { status: 'unknown', project: null };
+            }
+            if (cls.status === 'none') {
+                sawExplicitNone = true;
+            }
+        }
+    }
+
+    let exclusiveScope = null;
+    if (Array.isArray(allTitlebars) && allTitlebars.length > 0) {
+        exclusiveScope = findExclusivePaneScope(titlebarEl, allTitlebars);
+        if (exclusiveScope && exclusiveScope !== titlebarEl && typeof exclusiveScope.querySelector === 'function') {
+            const scopeTrigger = exclusiveScope.querySelector('[data-testid="project-selector-trigger"]');
+            if (scopeTrigger) {
+                const cls = classifyProjectLabel(extractTriggerRawLabel(scopeTrigger));
+                if (cls.status === 'project') {
+                    return { status: 'project', project: cls.project };
+                }
+                if (cls.status === 'loading') {
+                    return { status: 'unknown', project: null };
+                }
+                if (cls.status === 'none') {
+                    sawExplicitNone = true;
+                }
+            }
+        }
+    }
+
+    if (sawExplicitNone || inner.sawConversationBreadcrumb) {
+        return { status: 'none', project: null };
+    }
+
+    if (Array.isArray(allTitlebars) && allTitlebars.length > 1) {
+        const hasMoreActions = Boolean(titlebarEl.querySelector('[data-testid="titlebar-more-actions"]'));
+        const hasNativeEditor = Boolean(titlebarEl.querySelector('[data-testid^="open-editor"], [data-testid="install-editor"]'));
+        const scopeHasConvView = Boolean(exclusiveScope && typeof exclusiveScope.querySelector === 'function' && exclusiveScope.querySelector('[data-testid="conversation-view"]'));
+        if (hasMoreActions && !hasNativeEditor && scopeHasConvView) {
+            return { status: 'none', project: null };
+        }
+    }
+
+    return { status: 'unknown', project: null };
 }
 
 /**
  * Extract active project name scoped strictly to a single pane titlebar (or its enclosing split pane).
  */
 export function extractProjectNameFromTitlebar(titlebarEl, allTitlebars = null) {
-    if (!titlebarEl || typeof titlebarEl.querySelector !== 'function') return null;
-
-    // Priority 1: Explicit Project breadcrumb inside this titlebar
-    const projectBreadcrumb = titlebarEl.querySelector('[data-testid="breadcrumb-segment"][aria-label^="Project:"]');
-    if (projectBreadcrumb) {
-        const truncateEl = projectBreadcrumb.querySelector('.truncate');
-        const text = (truncateEl && truncateEl.textContent ? truncateEl.textContent : '').trim();
-        if (text) return text;
-        const label = (projectBreadcrumb.getAttribute('aria-label') || '').replace(/^Project:\s*/i, '').trim();
-        if (label) return label;
-    }
-
-    // Priority 2: Any non-conversation breadcrumb segment inside this titlebar
-    const breadcrumbSegments = Array.from(titlebarEl.querySelectorAll('[data-testid="breadcrumb-segment"]') || []);
-    for (const segment of breadcrumbSegments) {
-        const ariaLabel = segment.getAttribute('aria-label') || '';
-        if (/^conversation:/i.test(ariaLabel)) continue;
-        const truncateEl = segment.querySelector('.truncate');
-        const text = (truncateEl && truncateEl.textContent ? truncateEl.textContent : segment.textContent || '').trim();
-        if (text) return text;
-    }
-
-    // Priority 3: Project selector trigger directly inside this titlebar
-    const inlineTrigger = titlebarEl.querySelector('[data-testid="project-selector-trigger"]');
-    const inlineProj = extractFromTrigger(inlineTrigger);
-    if (inlineProj) return inlineProj;
-
-    // Priority 4: Legacy span.truncate.inline-block extraction scoped to this titlebar
-    const spans = Array.from(titlebarEl.querySelectorAll('span.truncate.inline-block') || []);
-    for (let i = 0; i < spans.length; i++) {
-        const span = spans[i];
-        const parent = span.parentElement;
-        if (parent) {
-            const nextSibling = parent.nextElementSibling;
-            if (nextSibling && nextSibling.textContent && nextSibling.textContent.trim() === '/') {
-                const siblingText = span.textContent ? span.textContent.trim() : '';
-                if (siblingText) return siblingText;
-            }
-        }
-    }
-
-    let result = null;
-    for (let i = spans.length - 1; i >= 0; i--) {
-        const span = spans[i];
-        if (typeof span.closest === 'function' && span.closest('[data-testid="breadcrumb-segment"][aria-label^="Conversation:"]')) {
-            continue;
-        }
-        const text = (span.textContent || '').trim();
-        if (text && text !== '/') {
-            result = text;
-            break;
-        }
-    }
-
-    if (result) {
-        const lowerResult = result.toLowerCase();
-        const ignoreList = ['new chat', '新对话', 'new conversation', 'untitled', 'antigravity'];
-        const isModelName = /^gemini\s+\d+\.\d+/.test(lowerResult) || lowerResult.includes('pro (') || lowerResult.includes('flash (') || lowerResult === 'gemini advanced' || lowerResult === 'gemini';
-        if (ignoreList.includes(lowerResult) || isModelName) {
-            result = null;
-        }
-    }
-    if (result) return result;
-
-    // Priority 5: Enclosing split pane's project-selector-trigger (for New Chat panes without breadcrumbs)
-    const paneRoot = typeof titlebarEl.closest === 'function' ? titlebarEl.closest('[data-pane-id], [data-tiling-pane]') : null;
-    if (paneRoot && typeof paneRoot.querySelector === 'function') {
-        const paneTrigger = paneRoot.querySelector('[data-testid="project-selector-trigger"]');
-        if (paneTrigger && typeof paneTrigger.closest === 'function' && paneTrigger.closest('[data-pane-id], [data-tiling-pane]') === paneRoot) {
-            const paneProj = extractFromTrigger(paneTrigger);
-            if (paneProj) return paneProj;
-        }
-    }
-
-    if (Array.isArray(allTitlebars) && allTitlebars.length > 0) {
-        const exclusiveScope = findExclusivePaneScope(titlebarEl, allTitlebars);
-        if (exclusiveScope && exclusiveScope !== titlebarEl && typeof exclusiveScope.querySelector === 'function') {
-            const scopeTrigger = exclusiveScope.querySelector('[data-testid="project-selector-trigger"]');
-            const scopeProj = extractFromTrigger(scopeTrigger);
-            if (scopeProj) return scopeProj;
-        }
-    }
-
-    return null;
+    return resolveTitlebarProjectState(titlebarEl, allTitlebars).project;
 }
 
 /**
@@ -190,8 +171,15 @@ function syncSplitPaneTitlebars() {
 
     for (const titlebarEl of titlebars) {
         const state = paneStateMap.get(titlebarEl) || { project: '', inFlightProject: '', requestSeq: 0 };
-        const extracted = extractProjectNameFromTitlebar(titlebarEl, titlebars);
-        const resolvedProject = extracted || state.project;
+        const paneRes = resolveTitlebarProjectState(titlebarEl, titlebars);
+
+        if (paneRes.status === 'none') {
+            paneStateMap.delete(titlebarEl);
+            applyThemeVars(titlebarEl, null);
+            continue;
+        }
+
+        const resolvedProject = paneRes.project || state.project;
 
         if (!resolvedProject) {
             clearThemeVars(titlebarEl);
@@ -240,6 +228,7 @@ export function initTopbar() {
          * 4. SPA Bug: React route changes (like navigating to "New Chat") can wipe document.documentElement.style, losing CSS variables. We now use MutationObserver to detect variable loss and restore them, while gracefully handling "New Chat" empty DOM states by falling back to currentProject and adding open-editor buttons to the CSS selector.
          * 5. Split-Pane Titlebar Bug: New multi-pane splits render per-pane titlebars ('div[class*="@container/titlebar"]' with '[data-testid="pane-titlebar-toolbar"]') that lack 'app-region: drag' and can be overridden by 'background.js' browser-hole transparent rules '(0, 7, 1)'. We now target them directly, boost specificity with ':is(html, #ag-topbar-specificity)', and inject per-pane CSS variables independently based on each pane's project.
          * 6. New Chat Project Switch Bug: Stamping inline '--topbar-bg-color: transparent' onto a single main titlebar blocks inheriting updated colors from 'document.documentElement' when switching projects in New Chat. Single-pane mode now clears per-pane inline vars so inheritance stays synced, while multi-pane New Chat panes resolve '[data-testid="project-selector-trigger"]' via exclusive ancestor scope.
+         * 7. Projectless Conversation Leakage: Conversations without a project ("Outside of project", unattached '/c/<uuid>' with only a 'Conversation:' breadcrumb) previously fell back to previous 'currentProject' / 'state.project' and inherited the prior conversation's color. We now distinguish explicit 'none' from transient 'unknown' via 'resolveActiveProjectState' / 'resolveTitlebarProjectState' and explicitly set 'transparent'/'inherit' (while keeping single-pane cleared to inherit 'document.documentElement').
          */
         /* 智能追踪特征选择器（兼容旧版备选） */
         :is(html, #ag-topbar-specificity) :is(
@@ -334,21 +323,31 @@ export function initTopbar() {
     document.head.appendChild(style);
 
     const checkAndSync = () => {
-        // 如果提取不到项目名，回退使用已知的 currentProject，防止在新对话页面 UI 隐藏项目名时彻底失效
-        const foundProject = extractActiveProjectName() || currentProject;
-        
-        // 检查 CSS 变量是否被 SPA 路由重置了（React 等框架在路由切换时可能会清空 html 的 inline style）
-        const isVarMissing = foundProject && !document.documentElement.style.getPropertyValue(TOPBAR_BG_VAR);
-        
-        if (foundProject && (foundProject !== currentProject || isVarMissing)) {
-            // 如果发现了新的项目，或者变量丢失了，则进行同步
-            if (foundProject !== currentProject) {
-                console.log(`[Antigravity] 识别到当前项目变化: ${foundProject}`);
-            } else {
-                console.log(`[Antigravity] SPA 路由切换导致主题变量丢失，尝试重新注入...`);
+        const activeState = resolveActiveProjectState();
+
+        if (activeState.status === 'none') {
+            if (currentProject !== "" || document.documentElement.style.getPropertyValue(TOPBAR_BG_VAR) !== 'transparent') {
+                console.log('[Antigravity] 当前对话无项目归属，清除顶栏主题色');
+                currentProject = "";
+                applyThemeVars(document.documentElement, null);
             }
-            currentProject = foundProject;
-            syncTopbarTheme(currentProject);
+        } else {
+            // 如果提取不到项目名（如 SPA 瞬态），回退使用已知的 currentProject，防止在新对话页面 UI 隐藏项目名时闪烁失效
+            const foundProject = activeState.project || currentProject;
+
+            // 检查 CSS 变量是否被 SPA 路由重置了（React 等框架在路由切换时可能会清空 html 的 inline style）
+            const isVarMissing = foundProject && !document.documentElement.style.getPropertyValue(TOPBAR_BG_VAR);
+
+            if (foundProject && (foundProject !== currentProject || isVarMissing)) {
+                // 如果发现了新的项目，或者变量丢失了，则进行同步
+                if (foundProject !== currentProject) {
+                    console.log(`[Antigravity] 识别到当前项目变化: ${foundProject}`);
+                } else {
+                    console.log(`[Antigravity] SPA 路由切换导致主题变量丢失，尝试重新注入...`);
+                }
+                currentProject = foundProject;
+                syncTopbarTheme(currentProject);
+            }
         }
 
         // 多分屏场景下，为每个独立分屏顶栏注入各自对应项目的主题色与文字对比度变量

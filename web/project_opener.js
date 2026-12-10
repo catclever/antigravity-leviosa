@@ -424,108 +424,250 @@ function updateSelectorButton() {
     syncActionTooltip(anchorResult);
 }
 
-export function extractActiveProjectName() {
-    // 0. 尝试新版 UI 提取
-    const trigger = document.querySelector('[data-testid="project-selector-trigger"]');
-    if (trigger) {
-        const ariaLabel = trigger.getAttribute('aria-label') || '';
-        const match = ariaLabel.match(/current:\s*(.+)$/);
-        if (match && match[1]) {
-            return match[1].trim();
-        }
-        const span = trigger.querySelector('span.truncate');
-        if (span && span.textContent.trim()) {
-            return span.textContent.trim();
-        }
+const NON_PROJECT_LABELS = new Set([
+    'new chat',
+    '新对话',
+    'new conversation',
+    'untitled',
+    'antigravity',
+    'general',
+    'outside of project',
+    'outside-of-project',
+    'select project',
+    'select workspace',
+    'new workspace',
+    'no project',
+    'no workspace',
+    'none',
+    'unassigned',
+    '无项目'
+]);
+const LOADING_PROJECT_LABELS = new Set(['loading...']);
+
+export function classifyProjectLabel(rawLabel) {
+    const trimmed = typeof rawLabel === 'string' ? rawLabel.trim() : '';
+    if (!trimmed) {
+        return { status: 'empty', project: null };
+    }
+    const lower = trimmed.toLowerCase();
+    if (LOADING_PROJECT_LABELS.has(lower)) {
+        return { status: 'loading', project: null };
+    }
+    const isModelName =
+        /^gemini\s+\d+\.\d+/.test(lower) ||
+        lower.includes('pro (') ||
+        lower.includes('flash (') ||
+        lower === 'gemini advanced' ||
+        lower === 'gemini';
+    if (NON_PROJECT_LABELS.has(lower) || isModelName) {
+        return { status: 'none', project: null };
+    }
+    return { status: 'project', project: trimmed };
+}
+
+export function extractTriggerRawLabel(trigger) {
+    if (!trigger) return null;
+    const ariaLabel = typeof trigger.getAttribute === 'function' ? (trigger.getAttribute('aria-label') || '') : '';
+    const match = ariaLabel.match(/current:\s*(.+)$/);
+    if (match && match[1]) {
+        return match[1].trim();
+    }
+    const span = typeof trigger.querySelector === 'function' ? trigger.querySelector('span.truncate') : null;
+    if (span && span.textContent && span.textContent.trim()) {
+        return span.textContent.trim();
+    }
+    return null;
+}
+
+/**
+ * Extract project resolution details from a titlebar element (or full document with searchRoot narrowing).
+ */
+export function extractProjectStateFromContainer(containerEl, { narrowToTopbarAnchor = false } = {}) {
+    if (!containerEl || typeof containerEl.querySelector !== 'function') {
+        return { status: 'empty', project: null, sawExplicitNone: false, sawConversationBreadcrumb: false };
     }
 
-    // 1. 优先尝试从面包屑 (breadcrumb) 中提取，兼容新版 <a> 标签及旧版 <span> 标签，并显式避开 Conversation 标题段
-    const projectBreadcrumb = document.querySelector('[data-testid="breadcrumb-segment"][aria-label^="Project:"]');
+    let sawExplicitNone = false;
+    let sawLoading = false;
+
+    const recordCandidate = (rawText) => {
+        const cls = classifyProjectLabel(rawText);
+        if (cls.status === 'project') return cls;
+        if (cls.status === 'none') sawExplicitNone = true;
+        if (cls.status === 'loading') sawLoading = true;
+        return null;
+    };
+
+    // 1. Explicit Project breadcrumb segment
+    const projectBreadcrumb = containerEl.querySelector('[data-testid="breadcrumb-segment"][aria-label^="Project:"]');
     if (projectBreadcrumb) {
         const truncateEl = projectBreadcrumb.querySelector('.truncate');
-        const text = (truncateEl ? truncateEl.textContent : '').trim();
-        if (text) {
-            return text;
-        }
+        const text = (truncateEl && truncateEl.textContent ? truncateEl.textContent : '').trim();
         const label = (projectBreadcrumb.getAttribute('aria-label') || '').replace(/^Project:\s*/i, '').trim();
-        if (label) {
-            return label;
+        const hit = recordCandidate(text || label);
+        if (hit) {
+            return { status: 'project', project: hit.project, sawExplicitNone: false, sawConversationBreadcrumb: false };
         }
     }
 
-    const breadcrumbSegments = Array.from(document.querySelectorAll('[data-testid="breadcrumb-segment"]'));
-    if (breadcrumbSegments.length > 0) {
-        for (const segment of breadcrumbSegments) {
-            const ariaLabel = segment.getAttribute('aria-label') || '';
-            if (/^conversation:/i.test(ariaLabel)) {
-                continue;
-            }
-            const truncateEl = segment.querySelector('.truncate');
-            const text = (truncateEl ? truncateEl.textContent : segment.textContent || '').trim();
-            if (text) {
-                return text;
-            }
-        }
-    }
-
-    /*
-     * [Bug Fix Document]
-     * 1. Problem: First time entering "New Chat" page (no breadcrumbs), the topbar background color disappears to transparent.
-     * 2. Root Cause: React SPA routes lazily mount DOM. If topbar isn't fully rendered, topbarAnchor is missing. The old logic defaulted searchRoot to `document`, accidentally searching the entire page body and wrongly extracting random body texts (like prompt suggestions) as the active project name.
-     * 3. Method: Initialized searchRoot to `null` and explicitly return `null` if topbar isn't found. This prevents document-wide pollution and safely triggers the fallback to the previous valid `currentProject`, preserving the topbar color during SPA transitions.
-     */
-    // 2. 限定搜索范围在顶栏内，防止误抓取页面主体中的内容（如模型名称）
-    let searchRoot = null;
-    const topbarAnchor = document.querySelector('[data-testid="titlebar-more-actions"], [data-testid^="open-editor"], [data-testid="install-editor"]');
-    if (topbarAnchor) {
-        searchRoot = topbarAnchor.closest('.justify-between') || topbarAnchor.parentElement;
-    }
-
-    if (!searchRoot) {
-        return null;
-    }
-
-    const spans = Array.from(searchRoot.querySelectorAll('span.truncate.inline-block'));
-    
-    // 2. 兼容旧版多目录模式：寻找后面跟着 '/' 的 span，正向遍历找到第一个
-    for (let i = 0; i < spans.length; i++) {
-        const span = spans[i];
-        
-        const parent = span.parentElement;
-        if (parent) {
-            const nextSibling = parent.nextElementSibling;
-            if (nextSibling && nextSibling.textContent.trim() === '/') {
-                return span.textContent.trim();
-            }
-        }
-    }
-    
-    // 3. 降级：单目录模式。直接取最后一个可见的 truncate span（跳过明确标记为 Conversation 的面包屑节点）
-    let result = null;
-    for (let i = spans.length - 1; i >= 0; i--) {
-        const span = spans[i];
-        if (span.closest('[data-testid="breadcrumb-segment"][aria-label^="Conversation:"]')) {
+    // 2. Any non-conversation breadcrumb segment
+    const breadcrumbSegments = Array.from(containerEl.querySelectorAll('[data-testid="breadcrumb-segment"]') || []);
+    let sawConversationBreadcrumb = false;
+    for (const segment of breadcrumbSegments) {
+        const ariaLabel = segment.getAttribute('aria-label') || '';
+        if (/^conversation:/i.test(ariaLabel)) {
+            sawConversationBreadcrumb = true;
             continue;
         }
-        const text = span.textContent.trim();
-        if (text && text !== '/') {
-            result = text;
-            break;
+        const truncateEl = segment.querySelector('.truncate');
+        const text = (truncateEl && truncateEl.textContent ? truncateEl.textContent : segment.textContent || '').trim();
+        const hit = recordCandidate(text);
+        if (hit) {
+            return { status: 'project', project: hit.project, sawExplicitNone: false, sawConversationBreadcrumb };
         }
     }
-    
-    if (result) {
-        // 过滤掉已知的非项目名称的 UI 文案，精准匹配模型名称，避免误杀名为 "gemini" 的真实项目
-        const lowerResult = result.toLowerCase();
-        const ignoreList = ['new chat', '新对话', 'new conversation', 'untitled', 'antigravity'];
-        const isModelName = /^gemini\s+\d+\.\d+/.test(lowerResult) || lowerResult.includes('pro (') || lowerResult.includes('flash (') || lowerResult === 'gemini advanced' || lowerResult === 'gemini';
-        
-        if (ignoreList.includes(lowerResult) || isModelName) {
-            return null;
+
+    // 3. Inline project-selector-trigger inside container
+    const inlineTrigger = containerEl.querySelector('[data-testid="project-selector-trigger"]');
+    if (inlineTrigger) {
+        const hit = recordCandidate(extractTriggerRawLabel(inlineTrigger));
+        if (hit) {
+            return { status: 'project', project: hit.project, sawExplicitNone: false, sawConversationBreadcrumb };
         }
     }
-    
-    return result;
+
+    // 4. Legacy topbar span extraction (narrowed to topbar anchor when inspecting full document)
+    let searchRoot = containerEl;
+    if (narrowToTopbarAnchor) {
+        searchRoot = null;
+        const topbarAnchor = containerEl.querySelector('[data-testid="titlebar-more-actions"], [data-testid^="open-editor"], [data-testid="install-editor"]');
+        if (topbarAnchor) {
+            searchRoot = (typeof topbarAnchor.closest === 'function' ? topbarAnchor.closest('.justify-between') : null) || topbarAnchor.parentElement;
+        }
+    }
+
+    if (searchRoot && typeof searchRoot.querySelectorAll === 'function') {
+        const spans = Array.from(searchRoot.querySelectorAll('span.truncate.inline-block') || []);
+
+        // 4a. Legacy multi-dir mode: span whose wrapper is followed by '/'
+        for (let i = 0; i < spans.length; i++) {
+            const span = spans[i];
+            const parent = span.parentElement;
+            if (parent) {
+                const nextSibling = parent.nextElementSibling;
+                if (nextSibling && nextSibling.textContent && nextSibling.textContent.trim() === '/') {
+                    const hit = recordCandidate(span.textContent ? span.textContent.trim() : '');
+                    if (hit) {
+                        return { status: 'project', project: hit.project, sawExplicitNone: false, sawConversationBreadcrumb };
+                    }
+                }
+            }
+        }
+
+        // 4b. Legacy single-dir fallback: last visible truncate span not inside Conversation breadcrumb
+        for (let i = spans.length - 1; i >= 0; i--) {
+            const span = spans[i];
+            if (typeof span.closest === 'function' && span.closest('[data-testid="breadcrumb-segment"][aria-label^="Conversation:"]')) {
+                continue;
+            }
+            const text = span.textContent ? span.textContent.trim() : '';
+            if (text && text !== '/') {
+                const hit = recordCandidate(text);
+                if (hit) {
+                    return { status: 'project', project: hit.project, sawExplicitNone: false, sawConversationBreadcrumb };
+                }
+                break;
+            }
+        }
+    }
+
+    if (sawLoading) {
+        return { status: 'loading', project: null, sawExplicitNone, sawConversationBreadcrumb };
+    }
+    if (sawExplicitNone) {
+        return { status: 'none', project: null, sawExplicitNone: true, sawConversationBreadcrumb };
+    }
+    return { status: 'empty', project: null, sawExplicitNone: false, sawConversationBreadcrumb };
+}
+
+/*
+ * [Bug Fix Document]
+ * 1. Problem: First time entering "New Chat" page (no breadcrumbs), the topbar background color disappears to transparent.
+ * 2. Root Cause: React SPA routes lazily mount DOM. If topbar isn't fully rendered, topbarAnchor is missing. The old logic defaulted searchRoot to `document`, accidentally searching the entire page body and wrongly extracting random body texts (like prompt suggestions) as the active project name.
+ * 3. Method: Initialized searchRoot to `null` and explicitly return `null` if topbar isn't found. This prevents document-wide pollution and safely triggers the fallback to the previous valid `currentProject`, preserving the topbar color during SPA transitions.
+ * 4. Projectless Conversation Fix: Conversations without a project ("Outside of project", unattached `/c/<uuid>` with only a `Conversation:` breadcrumb) returned `null`, causing topbar_color to fall back to the previous conversation's `currentProject` and project_opener to inject "Open in". Added `resolveActiveProjectState()` to distinguish explicit `'none'` (no-project conversation / non-project trigger) from transient `'unknown'`, clearing both topbar color and "Open in" UI when `'none'`.
+ */
+export function resolveActiveProjectState(doc = typeof document !== 'undefined' ? document : null, loc = typeof window !== 'undefined' ? window.location : null) {
+    if (!doc || typeof doc.querySelector !== 'function') {
+        return { status: 'unknown', project: null };
+    }
+
+    let sawExplicitNone = false;
+    let sawLoading = false;
+
+    // 0. Check New-Chat project selector trigger(s) first (preferred live control)
+    const triggers = Array.from(doc.querySelectorAll('[data-testid="project-selector-trigger"]') || []);
+    for (const trigger of triggers) {
+        const cls = classifyProjectLabel(extractTriggerRawLabel(trigger));
+        if (cls.status === 'project') {
+            return { status: 'project', project: cls.project };
+        }
+        if (cls.status === 'loading') {
+            sawLoading = true;
+        } else if (cls.status === 'none') {
+            sawExplicitNone = true;
+        }
+    }
+
+    // 1 & 2. Check breadcrumbs and topbar-anchored spans
+    const domState = extractProjectStateFromContainer(doc, { narrowToTopbarAnchor: true });
+    if (domState.status === 'project' && domState.project) {
+        return { status: 'project', project: domState.project };
+    }
+    if (domState.status === 'loading') {
+        sawLoading = true;
+    }
+    if (domState.sawExplicitNone) {
+        sawExplicitNone = true;
+    }
+
+    if (sawLoading) {
+        return { status: 'unknown', project: null };
+    }
+    if (sawExplicitNone) {
+        return { status: 'none', project: null };
+    }
+
+    // 3. Check explicit non-project URL query (?project=outside-of-project)
+    try {
+        const search = loc && typeof loc.search === 'string' ? loc.search : '';
+        if (search) {
+            const urlProj = new URLSearchParams(search).get('project');
+            if (urlProj && urlProj.trim().toLowerCase() === 'outside-of-project') {
+                return { status: 'none', project: null };
+            }
+        }
+    } catch (e) {}
+
+    // 4. Mounted conversation without a Project breadcrumb and without native editor open buttons -> explicitly no project
+    const hasNativeEditorBtn = Boolean(doc.querySelector('[data-testid^="open-editor"], [data-testid="install-editor"]'));
+    if (!hasNativeEditorBtn) {
+        if (domState.sawConversationBreadcrumb) {
+            return { status: 'none', project: null };
+        }
+        const pathname = loc && typeof loc.pathname === 'string' ? loc.pathname : '';
+        const isConvoRoute = /^\/c\/[a-f0-9-]+/i.test(pathname);
+        const hasMoreActions = Boolean(doc.querySelector('[data-testid="titlebar-more-actions"]'));
+        if (isConvoRoute && hasMoreActions) {
+            return { status: 'none', project: null };
+        }
+    }
+
+    return { status: 'unknown', project: null };
+}
+
+export function extractActiveProjectName() {
+    return resolveActiveProjectState().project;
 }
 
 export function extractActiveUUID() {
@@ -553,18 +695,55 @@ export function extractActiveUUID() {
     return null;
 }
 
+function isFallbackAnchorOwnedByProjectlessTitlebar(fb) {
+    if (!fb || typeof fb.closest !== 'function') return false;
+    const titlebar = fb.closest('div[class*="@container/titlebar"], div.select-none.justify-between');
+    if (!titlebar) return false;
+    const state = extractProjectStateFromContainer(titlebar, { narrowToTopbarAnchor: false });
+    if (state.status === 'project') return false;
+    if (state.status === 'none' || state.sawConversationBreadcrumb) return true;
+    return false;
+}
+
 function captureNativeIdeAnchor() {
     const btns = Array.from(document.querySelectorAll('[data-testid^="open-editor"], [data-testid="install-editor"]'));
     for (let i = btns.length - 1; i >= 0; i--) {
         const btn = btns[i];
         if (btn.getBoundingClientRect().width > 0) return { type: 'native', element: btn };
     }
-    const fallback = document.querySelector('[data-testid="titlebar-more-actions"]');
-    if (fallback && fallback.getBoundingClientRect().width > 0) return { type: 'fallback', element: fallback };
+    const fallbacks = Array.from(document.querySelectorAll('[data-testid="titlebar-more-actions"]'));
+    for (const fallback of fallbacks) {
+        if (fallback.getBoundingClientRect().width > 0 && !isFallbackAnchorOwnedByProjectlessTitlebar(fallback)) {
+            return { type: 'fallback', element: fallback };
+        }
+    }
     return null;
 }
 
-function maintainSelectorButton() {
+function removeInjectedOpenInUI() {
+    const standaloneGroup = document.getElementById('ag-standalone-open-in-group');
+    if (standaloneGroup) standaloneGroup.remove();
+
+    const selectorBtn = document.getElementById('ag-app-selector-btn');
+    if (selectorBtn) selectorBtn.remove();
+
+    const pureCssOverrides = document.getElementById('ag-pure-css-overrides');
+    if (pureCssOverrides) pureCssOverrides.remove();
+
+    if (appSelectorMenu && appSelectorMenu.style.display !== 'none') {
+        appSelectorMenu.style.display = 'none';
+    }
+    if (subProjSelectorMenu && subProjSelectorMenu.style.display !== 'none') {
+        subProjSelectorMenu.style.display = 'none';
+    }
+}
+
+export function maintainSelectorButton(projectState = resolveActiveProjectState()) {
+    if (projectState && projectState.status === 'none') {
+        removeInjectedOpenInUI();
+        return;
+    }
+
     const existingBtn = document.getElementById('ag-app-selector-btn');
     if (
         existingBtn &&
@@ -584,7 +763,17 @@ function maintainSelectorButton() {
     }
 
     const anchorResult = captureNativeIdeAnchor();
-    if (!anchorResult) return;
+    if (!anchorResult) {
+        if (!projectState || projectState.status !== 'project') {
+            removeInjectedOpenInUI();
+        }
+        return;
+    }
+
+    if (anchorResult.type === 'fallback' && (!projectState || projectState.status !== 'project')) {
+        removeInjectedOpenInUI();
+        return;
+    }
 
     if (anchorResult.type === 'native') {
         const nativeBtn = anchorResult.element;
@@ -721,11 +910,13 @@ function maintainSelectorButton() {
 
 export function initProjectOpener() {
     const checkAndInject = () => {
-        const foundProject = extractActiveProjectName();
-        if (foundProject) {
-            currentProject = foundProject;
+        const projectState = resolveActiveProjectState();
+        if (projectState.status === 'project' && projectState.project) {
+            currentProject = projectState.project;
+        } else if (projectState.status === 'none') {
+            currentProject = "";
         }
-        maintainSelectorButton();
+        maintainSelectorButton(projectState);
     };
 
     let rafId = null;
