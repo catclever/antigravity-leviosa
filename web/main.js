@@ -10,6 +10,7 @@ import { initSessionSwitcher } from './session_switcher.js';
 import { initOpenPathInFinder } from './open_path_in_finder.js';
 import { initPanelInject } from './panel_inject.js';
 import { initHistoryView } from './history_view.js';
+import { initCollectionPanel } from './collection_panel.js';
 import { initAccountLoginInject } from './account_login_inject.js';
 import { initFileEditor } from './file_editor.js';
 import { initProjectPermissions } from './project_permissions.js';
@@ -40,6 +41,9 @@ if (window === window.top) {
         
         // 新增 Conversation History ⚡ 复刻中心视图
         initHistoryView();
+
+        // 新增独立对话收藏夹面板与 Pin 菜单联动
+        initCollectionPanel();
 
         // 新增欢迎/登录界面多账号管理与切换注入
         initAccountLoginInject();

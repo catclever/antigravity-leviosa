@@ -162,8 +162,21 @@ if (!fs.existsSync(ARCHIVES_DIR)) {
     fs.mkdirSync(ARCHIVES_DIR, { recursive: true });
 }
 
+const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function isValidUuid(id) {
     return typeof id === 'string' && /^[a-f0-9][a-f0-9\-]{3,63}$/i.test(id);
+}
+
+function isStrictUuid(id) {
+    return typeof id === 'string' && STRICT_UUID_RE.test(id.trim());
+}
+
+function resolveCollectionsPath() {
+    return (
+        process.env.LEVIOSA_TEST_CONVERSATION_COLLECTIONS_PATH ||
+        path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_collections.json')
+    );
 }
 
 function isSafeFilename(name) {
@@ -823,6 +836,64 @@ function collectActiveKanbanLockedSessions(currentUuid = '') {
     } catch (e) {}
 
     return locked;
+}
+
+/**
+ * Strictly READ-ONLY load of `${LEVIOSA_TEST_CONVERSATION_COLLECTIONS_PATH || ~/.gemini/antigravity/conversation_collections.json}`
+ * to exempt both user-favorited conversations and pinned-snapshot conversations from auto-archiving.
+ * Missing or corrupt collection files never throw.
+ */
+function collectCollectionLockedSessions(existingLocked = null) {
+    const locked = existingLocked instanceof Map ? existingLocked : new Map();
+    const collectionsPath = resolveCollectionsPath();
+    let data = null;
+    try {
+        if (!fs.existsSync(collectionsPath)) return locked;
+        const raw = fs.readFileSync(collectionsPath, 'utf8');
+        data = JSON.parse(raw);
+    } catch (_err) {
+        return locked;
+    }
+
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return locked;
+    }
+
+    if (Array.isArray(data.favorites)) {
+        for (const fav of data.favorites) {
+            if (!fav || typeof fav !== 'object' || Array.isArray(fav)) continue;
+            const rawId = fav.id !== undefined ? fav.id : fav.uuid;
+            if (!isStrictUuid(rawId)) continue;
+            const key = String(rawId).trim().toLowerCase();
+            if (!locked.has(key)) {
+                locked.set(key, {
+                    reason: 'favorite_conversation',
+                    title: typeof fav.title === 'string' ? fav.title.trim() : '',
+                    project: typeof fav.project === 'string' ? fav.project.trim() : ''
+                });
+            }
+        }
+    }
+
+    const pinned = data.pinnedSnapshot;
+    if (pinned && typeof pinned === 'object' && !Array.isArray(pinned) && Array.isArray(pinned.ids)) {
+        for (const rawId of pinned.ids) {
+            if (!isStrictUuid(rawId)) continue;
+            const key = String(rawId).trim().toLowerCase();
+            if (!locked.has(key)) {
+                locked.set(key, {
+                    reason: 'pinned_conversation'
+                });
+            }
+        }
+    }
+
+    return locked;
+}
+
+function collectProtectedSessions(currentUuid = '') {
+    const locked = collectActiveKanbanLockedSessions(currentUuid);
+    return collectCollectionLockedSessions(locked);
 }
 
 function deleteUuidsFromLocalSqlite(uuids) {
@@ -2127,8 +2198,8 @@ async function handleLifecycle(options = {}) {
         return emptyRes;
     }
 
-    // 2. Active Kanban Session Lock Set + Current Open Session Lock
-    const lockedSessions = collectActiveKanbanLockedSessions(currentUuid);
+    // 2. Active Kanban Session Lock Set + Current Open Session Lock + Conversation Collections (Favorites & Pinned Snapshot)
+    const lockedSessions = collectProtectedSessions(currentUuid);
 
     // 3. Query Main Conversations BEFORE any Stage 1 mutation (preserving Revival Guard pre-run state)
     const initialIndexData = loadIndex();
@@ -2178,11 +2249,15 @@ async function handleLifecycle(options = {}) {
 
         const lockInfo = lockedSessions.get(uuid.toLowerCase());
         if (lockInfo) {
+            const resolvedTitle = title || lockInfo.title || '';
+            const resolvedProject = (lockInfo.reason === 'kanban_active_task'
+                ? (lockInfo.project || project)
+                : (project || lockInfo.project)) || 'General';
             lockedSkipped.push({
+                ...lockInfo,
                 uuid,
-                title,
-                project,
-                ...lockInfo
+                title: resolvedTitle,
+                project: resolvedProject
             });
             continue;
         }
@@ -2602,4 +2677,14 @@ async function main() {
     process.exit(1);
 }
 
-main();
+if (require.main === module) {
+    main();
+}
+
+module.exports = {
+    resolveCollectionsPath,
+    collectActiveKanbanLockedSessions,
+    collectCollectionLockedSessions,
+    collectProtectedSessions,
+    handleLifecycle
+};

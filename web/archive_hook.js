@@ -131,40 +131,120 @@ export function initArchiveHook() {
         return metadata;
     }
 
+    function notifyCollectionRemoved(uuid) {
+        if (!uuid || typeof uuid !== 'string') return;
+        const cleanUuid = uuid.trim().toLowerCase();
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanUuid)) return;
+        try {
+            window.dispatchEvent(new CustomEvent('leviosa:collection-changed', {
+                detail: { removedUuid: cleanUuid, source: 'archive_hook' }
+            }));
+        } catch (_err) {}
+        try {
+            fetch(`http://127.0.0.1:9216/api/script/apps/com.google.antigravity/worker/conversation_collections_api?action=remove&uuid=${encodeURIComponent(cleanUuid)}&nocache=1`).catch(() => {});
+        } catch (_err) {}
+    }
+
+    let lastMenuTriggerConvo = null;
+
+    const trackSidebarMenuTrigger = (e) => {
+        const target = e && e.target;
+        if (!target || typeof target.closest !== 'function') return;
+        const row = target.closest('[data-testid="conversation-row-sidebar"]');
+        if (!row) return;
+        const extracted = extractMetadataFromElement(row);
+        if (extracted && (extracted.uuid || (extracted.title && extracted.title !== 'Unknown'))) {
+            lastMenuTriggerConvo = extracted;
+        }
+    };
+    document.addEventListener('pointerdown', trackSidebarMenuTrigger, true);
+    document.addEventListener('mousedown', trackSidebarMenuTrigger, true);
+    document.addEventListener('contextmenu', trackSidebarMenuTrigger, true);
+
+    function resolveMenuItemMetadata(menuItem, fallbackTarget) {
+        const menu = menuItem ? menuItem.closest('.agy-overlay[role="menu"], [role="menu"]') : null;
+        const labelledBy = menu ? menu.getAttribute('aria-labelledby') : null;
+        if (labelledBy) {
+            const ownerEl = document.getElementById(labelledBy);
+            const ownerRow = ownerEl ? ownerEl.closest('[data-testid="conversation-row-sidebar"]') : null;
+            if (ownerRow) {
+                const ownerMeta = extractMetadataFromElement(ownerRow);
+                if (ownerMeta && ownerMeta.uuid) {
+                    return ownerMeta;
+                }
+            }
+        }
+        if (lastMenuTriggerConvo && lastMenuTriggerConvo.uuid) {
+            return { ...lastMenuTriggerConvo };
+        }
+        return extractMetadataFromElement(fallbackTarget);
+    }
+
     // 全局定义放行开关，用于“借刀杀人”触发原生删除
     let bypassDeleteIntercept = false;
+    let pendingDeepArchiveConvo = null;
 
     document.addEventListener('click', async (e) => {
         const target = e.target;
+        if (!target || typeof target.closest !== 'function') return;
+        const menuItem = target.closest('[role="menuitem"]');
         const btn = target.closest('button');
-        if (!btn) return;
+        if (!menuItem && !btn) return;
 
         // 如果放行开关打开，直接放行给原生 React 处理！
-        if (bypassDeleteIntercept) {
+        if (btn && bypassDeleteIntercept) {
             bypassDeleteIntercept = false; // 消费一次就关上
             return;
         }
 
+        const menuTestId = menuItem ? menuItem.getAttribute('data-testid') : '';
+        const isArchiveMenuItem = menuTestId === 'conversation-archive-menu-item';
+        const isDeleteMenuItem = menuTestId === 'conversation-delete-menu-item';
+
         // 使用更加鲁棒的原生属性（data-testid 或 aria-label）来定位浅层归档按钮
         // 彻底抛弃对脆弱的 SVG 路径的依赖
-        const isArchiveButton = btn.getAttribute('data-testid') === 'conversation-archive-button' || 
-                                (btn.getAttribute('aria-label') && btn.getAttribute('aria-label').includes('Archive'));
+        const isArchiveButton = Boolean(btn && (
+            btn.getAttribute('data-testid') === 'conversation-archive-button' ||
+            (btn.getAttribute('aria-label') && btn.getAttribute('aria-label').includes('Archive'))
+        ));
 
-        if (HOOK_CONFIG.enableShallowArchive && isArchiveButton) {
-            const { uuid, title, project } = extractMetadataFromElement(target);
+        if (isDeleteMenuItem) {
+            const meta = resolveMenuItemMetadata(menuItem, target);
+            if (meta && meta.uuid) {
+                pendingDeepArchiveConvo = meta;
+                notifyCollectionRemoved(meta.uuid);
+            }
+            return;
+        }
+
+        if (btn && btn.id !== 'ag-deep-archive-btn' && /^\s*delete\s*$/i.test(btn.textContent || '')) {
+            const popup = btn.closest('.p-4');
+            const popupTitle = popup?.querySelector('.font-medium.text-foreground')?.textContent?.trim();
+            if (popupTitle === 'Delete Conversation' && pendingDeepArchiveConvo?.uuid) {
+                notifyCollectionRemoved(pendingDeepArchiveConvo.uuid);
+            }
+        }
+
+        if (isArchiveMenuItem || isArchiveButton) {
+            const { uuid, title, project } = isArchiveMenuItem
+                ? resolveMenuItemMetadata(menuItem, target)
+                : extractMetadataFromElement(target);
             if (uuid) {
-                console.log(`[Antigravity Mod] 监听到浅层归档动作，UUID: ${uuid}，触发浅层清理...`);
-                try {
-                    const url = `http://127.0.0.1:9216/api/script/apps/com.google.antigravity/worker/archive_brain?action=shallow&uuid=${uuid}&title=${encodeURIComponent(title)}&project=${encodeURIComponent(project)}`;
-                    const res = await fetch(url);
-                    const data = await res.json();
-                    if (data.success) {
-                        console.log(`[Antigravity Mod] 归档浅层清理成功:`, data.output);
-                    } else {
-                        console.error(`[Antigravity Mod] 归档清理失败:`, data.error);
+                notifyCollectionRemoved(uuid);
+                if (HOOK_CONFIG.enableShallowArchive) {
+                    console.log(`[Antigravity Mod] 监听到浅层归档动作，UUID: ${uuid}，触发浅层清理...`);
+                    try {
+                        const url = `http://127.0.0.1:9216/api/script/apps/com.google.antigravity/worker/archive_brain?action=shallow&uuid=${uuid}&title=${encodeURIComponent(title)}&project=${encodeURIComponent(project)}`;
+                        const res = await fetch(url);
+                        const data = await res.json();
+                        if (data.success) {
+                            console.log(`[Antigravity Mod] 归档浅层清理成功:`, data.output);
+                        } else {
+                            console.error(`[Antigravity Mod] 归档清理失败:`, data.error);
+                        }
+                    } catch (err) {
+                        console.error(`[Antigravity Mod] 请求 TaiChi 后端失败:`, err);
                     }
-                } catch (err) {
-                    console.error(`[Antigravity Mod] 请求 TaiChi 后端失败:`, err);
                 }
             } else {
                 console.warn('[Antigravity Mod] 监听到浅层归档动作，但未能提取到 UUID。');
@@ -177,12 +257,10 @@ export function initArchiveHook() {
     // 注入“Deep Archive”按钮到删除弹窗的逻辑
     // ==========================================
     if (HOOK_CONFIG.enableDeepArchive) {
-        let pendingDeepArchiveConvo = null;
-
         // 记录用户最后点击的对话（为了拿到上下文）
         document.addEventListener('click', (e) => {
             // 放宽限制，只要是可点击的列表项或带有 hover 效果的按钮就尝试提取
-            const row = e.target.closest('div[role="button"], button.hover\\:bg-muted, .group');
+            const row = e.target.closest('[data-testid="conversation-row-sidebar"], div[role="button"], button.hover\\:bg-muted, .group');
             if (row) {
                 const extracted = extractMetadataFromElement(e.target);
                 if (extracted && (extracted.uuid || (extracted.title && extracted.title !== 'Unknown'))) {
@@ -271,6 +349,9 @@ export function initArchiveHook() {
                                 fetch(url).then(res => res.json()).then(data => {
                                     if (data.success) {
                                         console.log('[Antigravity Mod] Deep Archive 弹窗打包成功！准备点击原生 Delete。');
+                                        if (info.uuid) {
+                                            notifyCollectionRemoved(info.uuid);
+                                        }
                                         if (deleteBtn) deleteBtn.click();
                                     } else {
                                         alert('深层归档打包失败: ' + data.error);
@@ -316,6 +397,9 @@ export function initArchiveHook() {
                 }
                 const pathMatch = window.location.pathname.match(/\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
                 const currUuid = pathMatch ? pathMatch[1] : '';
+                try {
+                    await window.leviosaSyncPinnedToBackend?.();
+                } catch (_syncErr) {}
                 const url = 'http://127.0.0.1:9216/api/script/apps/com.google.antigravity/worker/conversation_history_api?action=auto_lifecycle'
                     + (currUuid ? '&currentUuid=' + encodeURIComponent(currUuid) : '');
                 const res = await fetch(url);

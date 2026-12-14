@@ -1,0 +1,2005 @@
+/**
+ * web/collection_panel.js
+ *
+ * Independent Conversation Collection Panel, Sidebar Hiding & Activation Visibility,
+ * Context Menu Collect/Uncollect Integration (with native Pin reuse), and Pinned Snapshot Sync.
+ */
+
+import { fetchThemeColor } from './api.js';
+import {
+    findReduxStore,
+    extractCascadeIdFromRow,
+    resolveSidebarRowProject,
+    resolveProjectFromReduxState,
+} from './project_dots.js';
+
+const API_BASE = 'http://127.0.0.1:9216/api/script/apps/com.google.antigravity/worker/conversation_collections_api';
+const STORAGE_KEY = 'leviosa_conversation_collections_v1';
+const PANEL_ID = 'leviosa-collection-panel';
+const STYLE_ID = 'leviosa-collection-style';
+const COLLECT_MENU_ITEM_TESTID = 'leviosa-conversation-collect-menu-item';
+const PIN_MENU_ITEM_SELECTOR = '[data-testid="conversation-pin-menu-item"]';
+const CONTEXT_MENU_SELECTOR = '.agy-overlay[role="menu"]';
+const SIDEBAR_ROW_SELECTOR = '[data-testid="conversation-row-sidebar"]';
+const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const PROJECT_COLOR_CACHE = new Map();
+
+let initialized = false;
+let isPanelOpen = false;
+let panelEl = null;
+let searchQuery = '';
+let isListLoading = false;
+let lastListError = '';
+let enrichedItems = [];
+let enrichedLoaded = false;
+
+let mutationSeq = 0;
+let hydrationPromise = null;
+let listFetchSeq = 0;
+let pinSyncDebounceTimer = null;
+let domSyncRafId = null;
+let lastSyncedPinnedKey = '';
+let cachedReactNavigate = null;
+
+let activatedFromPanelUuid = null;
+let activationConfirmed = false;
+let activationStartedAt = 0;
+let lastMenuTriggerConvo = null;
+
+let collectionsState = createEmptyCollectionsState();
+let favoritesSet = new Set();
+
+function createEmptyCollectionsState() {
+    return {
+        version: 1,
+        updatedAt: null,
+        favorites: [],
+        pinnedSnapshot: {
+            updatedAt: null,
+            ids: [],
+        },
+    };
+}
+
+export function normalizeUuid(id) {
+    if (typeof id !== 'string') return null;
+    const trimmed = id.trim();
+    return STRICT_UUID_RE.test(trimmed) ? trimmed.toLowerCase() : null;
+}
+
+export function encodePayloadB64Url(obj) {
+    const jsonStr = JSON.stringify(obj ?? {});
+    const bytes = new TextEncoder().encode(jsonStr);
+    let base64 = '';
+    if (typeof btoa === 'function') {
+        let binary = '';
+        const chunkLen = 8192;
+        for (let i = 0; i < bytes.length; i += chunkLen) {
+            const slice = bytes.subarray(i, Math.min(i + chunkLen, bytes.length));
+            for (let j = 0; j < slice.length; j++) {
+                binary += String.fromCharCode(slice[j]);
+            }
+        }
+        base64 = btoa(binary);
+    } else if (typeof Buffer !== 'undefined') {
+        base64 = Buffer.from(bytes).toString('base64');
+    } else {
+        throw new Error('No Base64 encoder available');
+    }
+    return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function escapeHtml(str) {
+    if (str === undefined || str === null) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function normalizeStateShape(raw) {
+    const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const rawFavs = Array.isArray(obj.favorites) ? obj.favorites : [];
+    const seenFavs = new Set();
+    const favorites = [];
+    for (const item of rawFavs) {
+        if (!item) continue;
+        const id = typeof item === 'string'
+            ? normalizeUuid(item)
+            : normalizeUuid(item.id !== undefined ? item.id : item.uuid);
+        if (!id || seenFavs.has(id)) continue;
+        seenFavs.add(id);
+        favorites.push({
+            id,
+            title: typeof item === 'object' && typeof item.title === 'string' ? item.title.trim() : '',
+            project: typeof item === 'object' && typeof item.project === 'string' ? item.project.trim() : '',
+            note: typeof item === 'object' && typeof item.note === 'string' ? item.note.trim() : '',
+            addedAt: typeof item === 'object' && typeof item.addedAt === 'string' ? item.addedAt : new Date().toISOString(),
+        });
+    }
+
+    const rawPinned = obj.pinnedSnapshot && typeof obj.pinnedSnapshot === 'object' ? obj.pinnedSnapshot : {};
+    const rawIds = Array.isArray(obj.pinnedSnapshot) ? obj.pinnedSnapshot : (Array.isArray(rawPinned.ids) ? rawPinned.ids : []);
+    const seenPinned = new Set();
+    const pinnedIds = [];
+    for (const rawId of rawIds) {
+        const id = normalizeUuid(rawId);
+        if (!id || seenPinned.has(id)) continue;
+        seenPinned.add(id);
+        pinnedIds.push(id);
+    }
+
+    return {
+        version: 1,
+        updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : null,
+        favorites,
+        pinnedSnapshot: {
+            updatedAt: typeof rawPinned.updatedAt === 'string' ? rawPinned.updatedAt : null,
+            ids: pinnedIds,
+        },
+    };
+}
+
+function rebuildFavoritesSet() {
+    const next = new Set();
+    for (const fav of collectionsState.favorites) {
+        const id = normalizeUuid(fav && fav.id);
+        if (id) next.add(id);
+    }
+    favoritesSet = next;
+}
+
+function loadLocalCollections() {
+    try {
+        if (typeof localStorage === 'undefined') return createEmptyCollectionsState();
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return createEmptyCollectionsState();
+        return normalizeStateShape(JSON.parse(raw));
+    } catch (_err) {
+        return createEmptyCollectionsState();
+    }
+}
+
+function saveLocalCollections(state) {
+    const normalized = normalizeStateShape(state);
+    collectionsState = normalized;
+    rebuildFavoritesSet();
+    try {
+        if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
+        }
+    } catch (_err) {
+        // Ignore storage quota or private mode failures
+    }
+    return normalized;
+}
+
+function dispatchCollectionChanged(detail = {}) {
+    if (typeof window === 'undefined' || typeof CustomEvent !== 'function') return;
+    try {
+        window.dispatchEvent(new CustomEvent('leviosa:collection-changed', {
+            detail: {
+                source: 'collection_panel',
+                count: favoritesSet.size,
+                ...detail,
+            },
+        }));
+    } catch (_err) {}
+}
+
+export function getCollectedIdsSet() {
+    return new Set(favoritesSet);
+}
+
+export function _resetCollectionStateForTesting() {
+    collectionsState = createEmptyCollectionsState();
+    favoritesSet = new Set();
+    mutationSeq = 0;
+    hydrationPromise = null;
+    listFetchSeq = 0;
+    lastSyncedPinnedKey = '';
+    activatedFromPanelUuid = null;
+    activationConfirmed = false;
+    activationStartedAt = 0;
+    lastMenuTriggerConvo = null;
+    isPanelOpen = false;
+    searchQuery = '';
+    enrichedItems = [];
+    enrichedLoaded = false;
+}
+
+function getCurrentUrlUuid() {
+    if (typeof window === 'undefined' || !window.location) return null;
+    const path = String(window.location.pathname || '');
+    const match = path.match(/\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+    return match ? match[1].toLowerCase() : null;
+}
+
+function getSelectedSidebarUuid() {
+    if (typeof document === 'undefined') return null;
+    const selectedRow = document.querySelector(`${SIDEBAR_ROW_SELECTOR}[data-selected="true"]`);
+    if (!selectedRow) return null;
+    return normalizeUuid(extractCascadeIdFromRow(selectedRow));
+}
+
+function extractRowMetadata(row) {
+    if (!row) return null;
+    const uuid = normalizeUuid(extractCascadeIdFromRow(row));
+    if (!uuid) return null;
+
+    let title = '';
+    const pillSpan = row.querySelector?.('[data-testid^="convo-pill-"]');
+    if (pillSpan && pillSpan.textContent) {
+        title = pillSpan.textContent.trim();
+    }
+    if (!title) {
+        const titleEl = row.querySelector?.('.truncate, span[title], [aria-label]');
+        if (titleEl) {
+            title = (titleEl.getAttribute?.('aria-label') || titleEl.getAttribute?.('title') || titleEl.textContent || '').trim();
+        }
+    }
+    if (!title) {
+        const link = row.querySelector?.('a[aria-label]');
+        if (link) title = (link.getAttribute('aria-label') || '').trim();
+    }
+
+    let project = '';
+    const subtext = row.getAttribute?.('data-subtext') || '';
+    try {
+        const resolved = resolveSidebarRowProject(row, null, subtext);
+        if (resolved) project = resolved;
+    } catch (_err) {}
+
+    if (!project && subtext.trim()) {
+        project = subtext.trim();
+    }
+    if (!project) {
+        try {
+            const store = findReduxStore(row);
+            const state = store && typeof store.getState === 'function' ? store.getState() : null;
+            const fromRedux = resolveProjectFromReduxState(state, uuid);
+            if (fromRedux) project = fromRedux;
+        } catch (_err) {}
+    }
+
+    const isPinned = row.getAttribute?.('data-pinned') === 'true';
+
+    return {
+        uuid,
+        title,
+        project,
+        isPinned,
+        rowEl: row,
+        ts: Date.now(),
+    };
+}
+
+function resolveCurrentConversationMeta() {
+    const uuid = getCurrentUrlUuid();
+    if (!uuid) return null;
+
+    let row = document.querySelector(`${SIDEBAR_ROW_SELECTOR}[data-cascade-id="${uuid}"]`)
+        || document.querySelector(`${SIDEBAR_ROW_SELECTOR}[data-selected="true"]`);
+    if (!row) {
+        const link = document.querySelector(`.bg-sidebar a[href="/c/${uuid}"], a[href="/c/${uuid}"]`);
+        if (link && !link.closest?.(`#${PANEL_ID}`) && !link.closest?.('#leviosa-history-view')) {
+            row = link.closest?.(SIDEBAR_ROW_SELECTOR) || null;
+        }
+    }
+
+    const fromRow = row ? extractRowMetadata(row) : null;
+    if (fromRow && fromRow.uuid === uuid) {
+        return fromRow;
+    }
+
+    let project = '';
+    try {
+        const store = findReduxStore();
+        const state = store && typeof store.getState === 'function' ? store.getState() : null;
+        if (state) {
+            project = resolveProjectFromReduxState(state, uuid) || '';
+        }
+    } catch (_err) {}
+
+    let title = '';
+    if (typeof document !== 'undefined' && document.title) {
+        const cleanedTitle = document.title.replace(/\s*[-–|]\s*Antigravity.*$/i, '').trim();
+        if (cleanedTitle && cleanedTitle.toLowerCase() !== 'antigravity') {
+            title = cleanedTitle;
+        }
+    }
+
+    return {
+        uuid,
+        title,
+        project,
+        isPinned: false,
+        rowEl: row || null,
+        ts: Date.now(),
+    };
+}
+
+export function reconcileActivatedVisibility() {
+    if (!activatedFromPanelUuid) return;
+
+    const urlUuid = getCurrentUrlUuid();
+    const selectedUuid = getSelectedSidebarUuid();
+
+    if (urlUuid === activatedFromPanelUuid || selectedUuid === activatedFromPanelUuid) {
+        activationConfirmed = true;
+        return;
+    }
+
+    const hasMovedElsewhere = Boolean(
+        (urlUuid && urlUuid !== activatedFromPanelUuid) ||
+        (selectedUuid && selectedUuid !== activatedFromPanelUuid) ||
+        (!urlUuid && activationConfirmed)
+    );
+
+    if (hasMovedElsewhere && (activationConfirmed || (Date.now() - activationStartedAt > 1200))) {
+        activatedFromPanelUuid = null;
+        activationConfirmed = false;
+    }
+}
+
+export function syncSidebarRowsVisibility() {
+    if (typeof document === 'undefined') return;
+
+    reconcileActivatedVisibility();
+
+    const rows = document.querySelectorAll(SIDEBAR_ROW_SELECTOR);
+    for (const row of rows) {
+        const uuid = normalizeUuid(extractCascadeIdFromRow(row));
+        const isCollected = Boolean(uuid && favoritesSet.has(uuid));
+
+        if (isCollected) {
+            if (row.getAttribute('data-leviosa-collected') !== 'true') {
+                row.setAttribute('data-leviosa-collected', 'true');
+            }
+            if (activatedFromPanelUuid && uuid === activatedFromPanelUuid) {
+                if (row.getAttribute('data-leviosa-collection-active') !== 'true') {
+                    row.setAttribute('data-leviosa-collection-active', 'true');
+                }
+            } else if (row.hasAttribute('data-leviosa-collection-active')) {
+                row.removeAttribute('data-leviosa-collection-active');
+            }
+        } else {
+            if (row.hasAttribute('data-leviosa-collected')) {
+                row.removeAttribute('data-leviosa-collected');
+            }
+            if (row.hasAttribute('data-leviosa-collection-active')) {
+                row.removeAttribute('data-leviosa-collection-active');
+            }
+        }
+    }
+
+    updateCollectionButtonBadge();
+}
+
+export function updateCollectionButtonBadge() {
+    if (typeof document === 'undefined') return;
+    const badge = document.getElementById('leviosa-collection-badge');
+    const btn = document.getElementById('leviosa-collection-button');
+    const count = favoritesSet.size;
+
+    if (badge) {
+        badge.textContent = String(count);
+        badge.style.display = count > 0 ? 'inline-flex' : 'none';
+    }
+    if (btn) {
+        btn.setAttribute('aria-label', count > 0 ? `对话收藏夹 (${count})` : '对话收藏夹');
+        btn.classList.toggle('text-amber-400', isPanelOpen);
+    }
+}
+
+export function collectPinnedUuids() {
+    const ids = new Set();
+    let hasSignal = false;
+
+    if (typeof document !== 'undefined') {
+        const allRows = document.querySelectorAll(SIDEBAR_ROW_SELECTOR);
+        if (allRows.length > 0) {
+            hasSignal = true;
+        }
+        const pinnedRows = document.querySelectorAll(`${SIDEBAR_ROW_SELECTOR}[data-pinned="true"]`);
+        for (const row of pinnedRows) {
+            const uuid = normalizeUuid(extractCascadeIdFromRow(row));
+            if (uuid) ids.add(uuid);
+        }
+    }
+
+    try {
+        const store = findReduxStore();
+        const state = store && typeof store.getState === 'function' ? store.getState() : null;
+        if (state && typeof state === 'object') {
+            const candidateArrays = [
+                state.pinnedConversations?.ids,
+                Array.isArray(state.pinnedConversations) ? state.pinnedConversations : null,
+                state.sidebar?.pinnedConversationIds,
+                state.sidebar?.pinnedIds,
+                state.trajectorySummaries?.pinnedIds,
+                state.trajectorySummaries?.pinnedConversationIds,
+            ];
+            for (const arr of candidateArrays) {
+                if (Array.isArray(arr)) {
+                    hasSignal = true;
+                    for (const rawId of arr) {
+                        const uuid = normalizeUuid(typeof rawId === 'object' && rawId ? (rawId.id || rawId.uuid || rawId.cascadeId) : rawId);
+                        if (uuid) ids.add(uuid);
+                    }
+                }
+            }
+            const summaries = state.trajectorySummaries?.summaries;
+            if (summaries && typeof summaries === 'object') {
+                for (const [key, val] of Object.entries(summaries)) {
+                    if (val && typeof val === 'object' && (val.pinned === true || val.isPinned === true)) {
+                        hasSignal = true;
+                        const uuid = normalizeUuid(key) || normalizeUuid(val.id || val.cascadeId);
+                        if (uuid) ids.add(uuid);
+                    }
+                }
+            }
+        }
+    } catch (_err) {}
+
+    return {
+        ids: Array.from(ids),
+        hasSignal,
+    };
+}
+
+export async function syncPinnedToBackend({ force = false, fetchImpl = globalThis.fetch } = {}) {
+    const { ids, hasSignal } = collectPinnedUuids();
+    if (ids.length === 0 && !hasSignal) {
+        return {
+            success: true,
+            skipped: true,
+            pinnedIds: collectionsState.pinnedSnapshot.ids.slice(),
+        };
+    }
+
+    const sortedKey = ids.slice().sort().join(',');
+    if (!force && sortedKey === lastSyncedPinnedKey) {
+        return {
+            success: true,
+            skipped: true,
+            pinnedIds: ids,
+        };
+    }
+
+    if (typeof fetchImpl !== 'function') {
+        return { success: false, error: 'fetch unavailable', pinnedIds: ids };
+    }
+
+    try {
+        const payloadB64 = encodePayloadB64Url({ ids });
+        const url = `${API_BASE}?action=sync_pinned&nocache=1&_t=${Date.now()}&payload_b64=${encodeURIComponent(payloadB64)}`;
+        const res = await fetchImpl(url);
+        const data = await res.json();
+        if (data && data.success) {
+            lastSyncedPinnedKey = sortedKey;
+            if (data.collections) {
+                // Only update pinnedSnapshot if a local favorites mutation did not happen mid-flight
+                collectionsState = normalizeStateShape({
+                    ...collectionsState,
+                    pinnedSnapshot: data.collections.pinnedSnapshot || {
+                        updatedAt: data.updatedAt || new Date().toISOString(),
+                        ids,
+                    },
+                });
+                saveLocalCollections(collectionsState);
+            }
+            return {
+                success: true,
+                pinnedIds: ids,
+            };
+        }
+        return {
+            success: false,
+            error: data?.error || 'sync_pinned failed',
+            pinnedIds: ids,
+        };
+    } catch (err) {
+        return {
+            success: false,
+            error: err?.message || String(err),
+            pinnedIds: ids,
+        };
+    }
+}
+
+function schedulePinnedSync() {
+    if (pinSyncDebounceTimer) {
+        clearTimeout(pinSyncDebounceTimer);
+    }
+    pinSyncDebounceTimer = setTimeout(() => {
+        pinSyncDebounceTimer = null;
+        syncPinnedToBackend({ force: false }).catch(() => {});
+    }, 600);
+}
+
+async function hydrateFromBackend({ force = false, fetchImpl = globalThis.fetch } = {}) {
+    if (!force && hydrationPromise) return hydrationPromise;
+    if (typeof fetchImpl !== 'function') return collectionsState;
+
+    const startSeq = mutationSeq;
+    const run = (async () => {
+        try {
+            const url = `${API_BASE}?action=get&nocache=1&_t=${Date.now()}`;
+            const res = await fetchImpl(url);
+            if (!res || !res.ok) return collectionsState;
+            const data = await res.json();
+            if (!data || !data.success) return collectionsState;
+
+            if (mutationSeq !== startSeq) {
+                return collectionsState;
+            }
+
+            if (data.exists && data.collections) {
+                saveLocalCollections(data.collections);
+                syncSidebarRowsVisibility();
+                if (isPanelOpen) {
+                    fetchAndRenderCollectionList();
+                }
+            } else if (!data.exists && (collectionsState.favorites.length > 0 || collectionsState.pinnedSnapshot.ids.length > 0)) {
+                const payloadB64 = encodePayloadB64Url({
+                    favorites: collectionsState.favorites,
+                    pinnedSnapshot: collectionsState.pinnedSnapshot,
+                });
+                const saveRes = await fetchImpl(`${API_BASE}?action=save&nocache=1&_t=${Date.now()}&payload_b64=${encodeURIComponent(payloadB64)}`);
+                const saveData = await saveRes.json().catch(() => null);
+                if (saveData && saveData.success && saveData.collections && mutationSeq === startSeq) {
+                    saveLocalCollections(saveData.collections);
+                }
+            }
+            return collectionsState;
+        } catch (_err) {
+            return collectionsState;
+        } finally {
+            if (hydrationPromise === run) {
+                hydrationPromise = null;
+            }
+        }
+    })();
+
+    hydrationPromise = run;
+    return run;
+}
+
+export async function collectConversation(meta, options = {}) {
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
+    const rawId = typeof meta === 'string' ? meta : (meta && (meta.id !== undefined ? meta.id : meta.uuid));
+    const uuid = normalizeUuid(rawId);
+    if (!uuid) {
+        return { success: false, error: 'Invalid uuid' };
+    }
+
+    const title = (typeof meta === 'object' && meta && typeof meta.title === 'string') ? meta.title.trim() : '';
+    const project = (typeof meta === 'object' && meta && typeof meta.project === 'string') ? meta.project.trim() : '';
+    const note = (typeof meta === 'object' && meta && typeof meta.note === 'string') ? meta.note.trim() : '';
+    const nowIso = new Date().toISOString();
+
+    mutationSeq++;
+    const opSeq = mutationSeq;
+
+    const nextFavorites = collectionsState.favorites.slice();
+    const existingIdx = nextFavorites.findIndex(item => item.id === uuid);
+    if (existingIdx >= 0) {
+        const prev = nextFavorites[existingIdx];
+        nextFavorites[existingIdx] = {
+            id: uuid,
+            title: title || prev.title,
+            project: project || prev.project,
+            note: note || prev.note,
+            addedAt: prev.addedAt || nowIso,
+        };
+    } else {
+        nextFavorites.unshift({
+            id: uuid,
+            title,
+            project,
+            note,
+            addedAt: nowIso,
+        });
+    }
+
+    saveLocalCollections({
+        ...collectionsState,
+        updatedAt: nowIso,
+        favorites: nextFavorites,
+    });
+    syncSidebarRowsVisibility();
+    dispatchCollectionChanged({ addedUuid: uuid });
+
+    if (isPanelOpen) {
+        renderPanelBody();
+    }
+
+    if (typeof fetchImpl !== 'function') {
+        return { success: true, id: uuid, localOnly: true };
+    }
+
+    try {
+        const payloadB64 = encodePayloadB64Url({
+            id: uuid,
+            title,
+            project,
+            note,
+            addedAt: nowIso,
+        });
+        const url = `${API_BASE}?action=add&nocache=1&_t=${Date.now()}&payload_b64=${encodeURIComponent(payloadB64)}`;
+        const res = await fetchImpl(url);
+        const data = await res.json();
+        if (data && data.success && data.collections && mutationSeq === opSeq) {
+            saveLocalCollections(data.collections);
+            syncSidebarRowsVisibility();
+        }
+        if (isPanelOpen && !options.skipRefresh) {
+            fetchAndRenderCollectionList();
+        }
+        return data || { success: true, id: uuid };
+    } catch (err) {
+        return { success: false, error: err?.message || String(err), id: uuid };
+    }
+}
+
+export async function uncollectConversation(rawUuid, options = {}) {
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
+    const uuid = normalizeUuid(rawUuid);
+    if (!uuid) {
+        return { success: false, error: 'Invalid uuid' };
+    }
+
+    const nowIso = new Date().toISOString();
+    mutationSeq++;
+    const opSeq = mutationSeq;
+
+    if (activatedFromPanelUuid === uuid) {
+        activatedFromPanelUuid = null;
+        activationConfirmed = false;
+    }
+
+    const nextFavorites = collectionsState.favorites.filter(item => item.id !== uuid);
+    enrichedItems = enrichedItems.filter(item => item.id !== uuid);
+
+    saveLocalCollections({
+        ...collectionsState,
+        updatedAt: nowIso,
+        favorites: nextFavorites,
+    });
+    syncSidebarRowsVisibility();
+
+    if (!options.silentEvent) {
+        dispatchCollectionChanged({ removedUuid: uuid });
+    }
+    if (isPanelOpen) {
+        renderPanelBody();
+    }
+
+    if (options.skipBackend || typeof fetchImpl !== 'function') {
+        return { success: true, removed: true, id: uuid };
+    }
+
+    try {
+        const url = `${API_BASE}?action=remove&uuid=${encodeURIComponent(uuid)}&nocache=1&_t=${Date.now()}`;
+        const res = await fetchImpl(url);
+        const data = await res.json();
+        if (data && data.success && data.collections && mutationSeq === opSeq) {
+            saveLocalCollections(data.collections);
+            syncSidebarRowsVisibility();
+        }
+        if (isPanelOpen && !options.skipRefresh) {
+            fetchAndRenderCollectionList();
+        }
+        return data || { success: true, id: uuid };
+    } catch (err) {
+        return { success: false, error: err?.message || String(err), id: uuid };
+    }
+}
+
+async function importAllPinnedConversations() {
+    const candidates = collectUncollectedPinnedRows();
+    if (candidates.length === 0) return;
+
+    const nowIso = new Date().toISOString();
+    mutationSeq++;
+    const opSeq = mutationSeq;
+
+    const merged = collectionsState.favorites.slice();
+    const seen = new Set(merged.map(f => f.id));
+    for (const item of candidates) {
+        if (!item.uuid || seen.has(item.uuid)) continue;
+        seen.add(item.uuid);
+        merged.unshift({
+            id: item.uuid,
+            title: item.title || '',
+            project: item.project || '',
+            note: '',
+            addedAt: nowIso,
+        });
+    }
+
+    saveLocalCollections({
+        ...collectionsState,
+        updatedAt: nowIso,
+        favorites: merged,
+    });
+    syncSidebarRowsVisibility();
+    dispatchCollectionChanged({ importedCount: candidates.length });
+    renderPanelBody();
+
+    if (typeof globalThis.fetch === 'function') {
+        try {
+            const payloadB64 = encodePayloadB64Url({
+                favorites: merged,
+            });
+            const url = `${API_BASE}?action=save&nocache=1&_t=${Date.now()}&payload_b64=${encodeURIComponent(payloadB64)}`;
+            const res = await globalThis.fetch(url);
+            const data = await res.json();
+            if (data && data.success && data.collections && mutationSeq === opSeq) {
+                saveLocalCollections(data.collections);
+                syncSidebarRowsVisibility();
+            }
+        } catch (_err) {}
+    }
+
+    if (isPanelOpen) {
+        fetchAndRenderCollectionList();
+    }
+}
+
+function collectUncollectedPinnedRows() {
+    if (typeof document === 'undefined') return [];
+    const results = [];
+    const seen = new Set();
+
+    const pinnedRows = document.querySelectorAll(`${SIDEBAR_ROW_SELECTOR}[data-pinned="true"]`);
+    for (const row of pinnedRows) {
+        const meta = extractRowMetadata(row);
+        if (!meta || !meta.uuid || seen.has(meta.uuid) || favoritesSet.has(meta.uuid)) continue;
+        seen.add(meta.uuid);
+        results.push(meta);
+    }
+
+    const { ids } = collectPinnedUuids();
+    for (const uuid of ids) {
+        if (seen.has(uuid) || favoritesSet.has(uuid)) continue;
+        seen.add(uuid);
+        let project = '';
+        let title = '';
+        try {
+            const store = findReduxStore();
+            const state = store && typeof store.getState === 'function' ? store.getState() : null;
+            if (state) {
+                project = resolveProjectFromReduxState(state, uuid) || '';
+                const sum = state.trajectorySummaries?.summaries?.[uuid] || state.trajectorySummaries?.externalSummaries?.[uuid];
+                if (sum && typeof sum.title === 'string') {
+                    title = sum.title.trim();
+                }
+            }
+        } catch (_err) {}
+        results.push({
+            uuid,
+            title,
+            project,
+            isPinned: true,
+            rowEl: null,
+        });
+    }
+
+    return results;
+}
+
+function tryReactNavigate(targetPath) {
+    if (typeof cachedReactNavigate === 'function') {
+        try {
+            cachedReactNavigate(targetPath);
+            return true;
+        } catch (_e) {
+            cachedReactNavigate = null;
+        }
+    }
+
+    const candidateNodes = [
+        document.querySelector('[data-testid="new-conversation-button"]'),
+        document.querySelector('[data-testid="history-button"]'),
+        document.querySelector('nav a[href^="/"]'),
+        document.querySelector('aside a[href^="/"]'),
+        document.querySelector('#root'),
+    ].filter(Boolean);
+
+    for (const node of candidateNodes) {
+        const fiberKey = Object.keys(node).find(k => k.startsWith('__reactFiber$'));
+        if (!fiberKey) continue;
+
+        let curr = node[fiberKey];
+        let depth = 0;
+        while (curr && depth < 35) {
+            if (curr.memoizedProps) {
+                const props = curr.memoizedProps;
+                if (typeof props.navigate === 'function') {
+                    cachedReactNavigate = props.navigate;
+                    try { cachedReactNavigate(targetPath); return true; } catch (_e) {}
+                }
+                if (props.router && typeof props.router.navigate === 'function') {
+                    cachedReactNavigate = (p) => props.router.navigate(p);
+                    try { cachedReactNavigate(targetPath); return true; } catch (_e) {}
+                }
+                if (props.value && props.value.navigator && typeof props.value.navigator.push === 'function') {
+                    cachedReactNavigate = (p) => props.value.navigator.push(p);
+                    try { cachedReactNavigate(targetPath); return true; } catch (_e) {}
+                }
+            }
+
+            if (curr.dependencies && curr.dependencies.firstContext) {
+                let ctx = curr.dependencies.firstContext;
+                let guard = 0;
+                while (ctx && guard < 30) {
+                    const val = ctx.memoizedValue;
+                    if (val) {
+                        if (typeof val.navigate === 'function') {
+                            cachedReactNavigate = val.navigate;
+                            try { cachedReactNavigate(targetPath); return true; } catch (_e) {}
+                        }
+                        if (val.navigator && typeof val.navigator.push === 'function') {
+                            cachedReactNavigate = (p) => val.navigator.push(p);
+                            try { cachedReactNavigate(targetPath); return true; } catch (_e) {}
+                        }
+                        if (val.router && typeof val.router.navigate === 'function') {
+                            cachedReactNavigate = (p) => val.router.navigate(p);
+                            try { cachedReactNavigate(targetPath); return true; } catch (_e) {}
+                        }
+                    }
+                    ctx = ctx.next;
+                    guard++;
+                }
+            }
+
+            curr = curr.return;
+            depth++;
+        }
+    }
+
+    return false;
+}
+
+function scrollSidebarRowIntoView(targetPath) {
+    if (typeof document === 'undefined') return;
+    const links = document.querySelectorAll(`.bg-sidebar a[href="${targetPath}"], a[href="${targetPath}"]`);
+    for (const link of links) {
+        if (link.closest(`#${PANEL_ID}`) || link.closest('#leviosa-history-view')) continue;
+        const row = link.closest(SIDEBAR_ROW_SELECTOR) || link;
+        if (typeof row.scrollIntoView === 'function') {
+            row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+        break;
+    }
+}
+
+export function navigateToConversation(convoId) {
+    const uuid = normalizeUuid(convoId);
+    if (!uuid || typeof window === 'undefined') return;
+    const targetPath = `/c/${uuid}`;
+
+    if (window.location?.pathname === targetPath) {
+        setTimeout(() => scrollSidebarRowIntoView(targetPath), 40);
+        return;
+    }
+
+    // 1. Prefer TanStack Router
+    if (window.__TSR_ROUTER__ && typeof window.__TSR_ROUTER__.navigate === 'function') {
+        try {
+            window.__TSR_ROUTER__.navigate({ to: targetPath });
+            setTimeout(() => scrollSidebarRowIntoView(targetPath), 80);
+            return;
+        } catch (_err) {}
+    }
+
+    // 2. Fallback: Sidebar link click
+    if (typeof document !== 'undefined') {
+        const links = document.querySelectorAll(`.bg-sidebar a[href="${targetPath}"], a[href="${targetPath}"]`);
+        for (const link of links) {
+            if (link.closest(`#${PANEL_ID}`) || link.closest('#leviosa-history-view')) continue;
+            link.click();
+            const row = link.closest(SIDEBAR_ROW_SELECTOR) || link;
+            if (typeof row.scrollIntoView === 'function') {
+                row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+            }
+            return;
+        }
+    }
+
+    // 3. Fallback: React Fiber navigate
+    if (tryReactNavigate(targetPath)) {
+        setTimeout(() => scrollSidebarRowIntoView(targetPath), 80);
+        return;
+    }
+
+    // 4. Fallback: HTML5 history.pushState + popstate
+    try {
+        window.history.pushState(null, '', targetPath);
+        if (typeof PopStateEvent === 'function') {
+            window.dispatchEvent(new PopStateEvent('popstate'));
+        }
+        setTimeout(() => scrollSidebarRowIntoView(targetPath), 80);
+    } catch (_e) {}
+}
+
+export function activateConversationFromPanel(rawUuid) {
+    const uuid = normalizeUuid(rawUuid);
+    if (!uuid) return;
+
+    activatedFromPanelUuid = uuid;
+    activationConfirmed = false;
+    activationStartedAt = Date.now();
+    syncSidebarRowsVisibility();
+    toggleCollectionPanel(false);
+    navigateToConversation(uuid);
+    // Re-sync after synchronous/async route updates
+    syncSidebarRowsVisibility();
+}
+
+function ensureStyles() {
+    if (typeof document === 'undefined') return;
+    let styleEl = document.getElementById(STYLE_ID);
+    if (!styleEl) {
+        styleEl = document.createElement('style');
+        styleEl.id = STYLE_ID;
+        (document.head || document.documentElement).appendChild(styleEl);
+    }
+    styleEl.textContent = `
+        [data-testid="conversation-row-sidebar"][data-leviosa-collected="true"]:not([data-selected="true"]):not([data-leviosa-collection-active="true"]) {
+            display: none !important;
+        }
+
+        #leviosa-history-row,
+        #leviosa-history-row *,
+        #leviosa-collection-button,
+        #leviosa-collection-button *,
+        #${PANEL_ID},
+        #${PANEL_ID} *,
+        [data-testid="${COLLECT_MENU_ITEM_TESTID}"],
+        [data-testid="${COLLECT_MENU_ITEM_TESTID}"] * {
+            -webkit-app-region: no-drag !important;
+            app-region: no-drag !important;
+        }
+
+        [data-testid="${COLLECT_MENU_ITEM_TESTID}"] {
+            pointer-events: auto !important;
+            cursor: pointer !important;
+        }
+
+        [data-testid="${COLLECT_MENU_ITEM_TESTID}"]:hover {
+            background-color: var(--secondary, rgba(255, 255, 255, 0.08)) !important;
+            color: var(--foreground, #ffffff) !important;
+        }
+
+        #${PANEL_ID} {
+            position: fixed;
+            z-index: 99997;
+            display: none;
+            flex-direction: column;
+            background: rgba(15, 17, 23, 0.90);
+            backdrop-filter: blur(24px) saturate(165%);
+            -webkit-backdrop-filter: blur(24px) saturate(165%);
+            border-top: 1px solid rgba(255, 255, 255, 0.08);
+            border-right: 1px solid rgba(255, 255, 255, 0.14);
+            border-radius: 0 8px 0 0;
+            box-shadow: 8px 0 28px rgba(0, 0, 0, 0.45);
+            color: #e5e7eb;
+            overflow: hidden;
+            font-family: inherit;
+        }
+
+        #${PANEL_ID} .lcp-header {
+            display: flex;
+            flex-direction: column;
+            gap: 7px;
+            padding: 10px 10px 9px 10px;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+            background: rgba(255, 255, 255, 0.02);
+        }
+
+        #${PANEL_ID} .lcp-title-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+        }
+
+        #${PANEL_ID} .lcp-title {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 12.5px;
+            font-weight: 600;
+            color: #f9fafb;
+            user-select: none;
+            min-width: 0;
+        }
+
+        #${PANEL_ID} .lcp-close-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 22px;
+            height: 22px;
+            border-radius: 6px;
+            border: 1px solid transparent;
+            background: transparent;
+            color: rgba(156, 163, 175, 0.85);
+            cursor: pointer;
+            flex-shrink: 0;
+            transition: background-color 0.12s ease, color 0.12s ease;
+        }
+
+        #${PANEL_ID} .lcp-close-btn:hover {
+            background: rgba(255, 255, 255, 0.10);
+            color: #ffffff;
+        }
+
+        #${PANEL_ID} .lcp-count-pill {
+            font-size: 10.5px;
+            line-height: 1;
+            padding: 2px 6px;
+            border-radius: 9999px;
+            background: rgba(245, 158, 11, 0.16);
+            color: rgb(251, 191, 36);
+            border: 1px solid rgba(245, 158, 11, 0.32);
+            font-weight: 600;
+        }
+
+        #${PANEL_ID} .lcp-actions-row {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            width: 100%;
+        }
+
+        #${PANEL_ID} .lcp-action-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex: 1 1 0;
+            min-width: 0;
+            gap: 4px;
+            height: 25px;
+            padding: 0 7px;
+            border-radius: 7px;
+            font-size: 11px;
+            font-weight: 500;
+            cursor: pointer;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(255, 255, 255, 0.06);
+            color: #e5e7eb;
+            transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+        }
+
+        #${PANEL_ID} .lcp-action-btn:hover:not(:disabled) {
+            background: rgba(255, 255, 255, 0.12);
+            border-color: rgba(255, 255, 255, 0.26);
+            color: #ffffff;
+        }
+
+        #${PANEL_ID} .lcp-action-btn:disabled {
+            opacity: 0.45;
+            cursor: not-allowed;
+        }
+
+        #${PANEL_ID} .lcp-action-btn.is-primary {
+            background: rgba(245, 158, 11, 0.16);
+            border-color: rgba(245, 158, 11, 0.36);
+            color: rgb(253, 224, 71);
+        }
+
+        #${PANEL_ID} .lcp-action-btn.is-primary:hover:not(:disabled) {
+            background: rgba(245, 158, 11, 0.28);
+            border-color: rgba(245, 158, 11, 0.55);
+            color: #ffffff;
+        }
+
+        #${PANEL_ID} .lcp-search-wrap {
+            position: relative;
+            display: flex;
+            align-items: center;
+        }
+
+        #${PANEL_ID} .lcp-search-icon {
+            position: absolute;
+            left: 9px;
+            color: rgba(156, 163, 175, 0.8);
+            pointer-events: none;
+        }
+
+        #${PANEL_ID} .lcp-search-input {
+            width: 100%;
+            height: 30px;
+            padding: 0 10px 0 28px;
+            border-radius: 8px;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            background: rgba(0, 0, 0, 0.28);
+            color: #f3f4f6;
+            font-size: 12px;
+            outline: none;
+            transition: border-color 0.15s ease, background-color 0.15s ease;
+        }
+
+        #${PANEL_ID} .lcp-search-input:focus {
+            border-color: rgba(245, 158, 11, 0.55);
+            background: rgba(0, 0, 0, 0.42);
+        }
+
+        #${PANEL_ID} .lcp-search-input::placeholder {
+            color: rgba(156, 163, 175, 0.65);
+        }
+
+        #${PANEL_ID} .lcp-list {
+            flex: 1 1 auto;
+            overflow-y: auto;
+            padding: 6px;
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+            overscroll-behavior: contain;
+            scrollbar-width: thin;
+            scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+        }
+
+        #${PANEL_ID} .lcp-list::-webkit-scrollbar {
+            width: 5px;
+        }
+        #${PANEL_ID} .lcp-list::-webkit-scrollbar-thumb {
+            background: rgba(255, 255, 255, 0.18);
+            border-radius: 9999px;
+        }
+
+        #${PANEL_ID} .lcp-item {
+            position: relative;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            padding: 6px 8px;
+            border-radius: 7px;
+            cursor: pointer;
+            border: 1px solid transparent;
+            transition: background-color 0.12s ease, border-color 0.12s ease;
+        }
+
+        #${PANEL_ID} .lcp-item:hover {
+            background: rgba(255, 255, 255, 0.08);
+            border-color: rgba(255, 255, 255, 0.08);
+        }
+
+        #${PANEL_ID} .lcp-item.is-active {
+            background: rgba(245, 158, 11, 0.12);
+            border-color: rgba(245, 158, 11, 0.30);
+        }
+
+        #${PANEL_ID} .lcp-item-main {
+            min-width: 0;
+            flex: 1 1 auto;
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+        }
+
+        #${PANEL_ID} .lcp-item-top {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+        }
+
+        #${PANEL_ID} .lcp-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 9999px;
+            flex-shrink: 0;
+            background-color: rgba(156, 163, 175, 0.65);
+        }
+
+        #${PANEL_ID} .lcp-item-title {
+            font-size: 12.5px;
+            font-weight: 500;
+            color: #f3f4f6;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        #${PANEL_ID} .lcp-item-meta {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+            padding-left: 13px;
+            font-size: 11px;
+            color: rgba(156, 163, 175, 0.85);
+        }
+
+        #${PANEL_ID} .lcp-project-badge {
+            padding: 1px 6px;
+            border-radius: 9999px;
+            background: rgba(255, 255, 255, 0.07);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            color: rgba(229, 231, 235, 0.9);
+            font-size: 10px;
+            line-height: 1.35;
+            max-width: 140px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        #${PANEL_ID} .lcp-pill {
+            font-size: 10px;
+            line-height: 1.35;
+            padding: 1px 6px;
+            border-radius: 9999px;
+            white-space: nowrap;
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            flex-shrink: 0;
+        }
+
+        #${PANEL_ID} .lcp-pill-running {
+            background: rgba(245, 158, 11, 0.16);
+            color: rgb(251, 191, 36);
+            border: 1px solid rgba(245, 158, 11, 0.34);
+        }
+
+        #${PANEL_ID} .lcp-pill-archived {
+            background: rgba(148, 163, 184, 0.14);
+            color: rgb(203, 213, 225);
+            border: 1px solid rgba(148, 163, 184, 0.28);
+        }
+
+        #${PANEL_ID} .lcp-pill-cold {
+            background: rgba(56, 189, 248, 0.12);
+            color: rgb(125, 211, 252);
+            border: 1px solid rgba(56, 189, 248, 0.28);
+        }
+
+        #${PANEL_ID} .lcp-pill-deep {
+            background: rgba(168, 85, 247, 0.12);
+            color: rgb(216, 180, 254);
+            border: 1px solid rgba(168, 85, 247, 0.28);
+        }
+
+        #${PANEL_ID} .lcp-remove-btn {
+            display: none;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+            width: 22px;
+            height: 22px;
+            padding: 0;
+            border-radius: 6px;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            background: rgba(255, 255, 255, 0.06);
+            color: rgba(156, 163, 175, 0.92);
+            cursor: pointer;
+            transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+        }
+
+        #${PANEL_ID} .lcp-item:hover .lcp-remove-btn {
+            display: inline-flex;
+        }
+
+        #${PANEL_ID} .lcp-remove-btn:hover {
+            background: rgba(239, 68, 68, 0.20);
+            border-color: rgba(239, 68, 68, 0.42);
+            color: rgb(252, 165, 165);
+        }
+
+        #${PANEL_ID} .lcp-empty {
+            padding: 28px 16px;
+            text-align: center;
+            font-size: 12px;
+            color: rgba(156, 163, 175, 0.75);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 6px;
+        }
+    `;
+}
+
+function ensurePanelElement() {
+    if (typeof document === 'undefined') return null;
+    ensureStyles();
+
+    const existing = document.getElementById(PANEL_ID);
+    if (existing) {
+        panelEl = existing;
+        return panelEl;
+    }
+
+    const el = document.createElement('div');
+    el.id = PANEL_ID;
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-label', '对话收藏夹');
+    el.innerHTML = `
+        <div class="lcp-header">
+            <div class="lcp-title-row">
+                <div class="lcp-title">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" style="color: rgb(251, 191, 36); flex-shrink: 0;">
+                        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+                    </svg>
+                    <span class="truncate">对话收藏夹</span>
+                    <span id="lcp-count-pill" class="lcp-count-pill">0</span>
+                </div>
+                <button type="button" id="lcp-close-btn" class="lcp-close-btn" title="关闭收藏夹 (Esc)" aria-label="关闭收藏夹">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M18 6 6 18"></path>
+                        <path d="m6 6 12 12"></path>
+                    </svg>
+                </button>
+            </div>
+            <div class="lcp-actions-row">
+                <button type="button" id="lcp-collect-current-btn" class="lcp-action-btn is-primary" title="收藏当前会话">+ 收藏当前</button>
+                <button type="button" id="lcp-import-pinned-btn" class="lcp-action-btn" title="将侧边栏已 Pin 但未收藏的会话导入收藏夹">导入已 Pin (0)</button>
+            </div>
+            <div class="lcp-search-wrap">
+                <svg class="lcp-search-icon" xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <path d="m21 21-4.3-4.3"></path>
+                </svg>
+                <input type="text" id="lcp-search-input" class="lcp-search-input" placeholder="搜索收藏会话..." value="">
+            </div>
+        </div>
+        <div id="lcp-list" class="lcp-list"></div>
+    `;
+
+    document.body.appendChild(el);
+    panelEl = el;
+
+    const closeBtn = el.querySelector('#lcp-close-btn');
+    if (closeBtn) {
+        closeBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleCollectionPanel(false);
+        });
+    }
+
+    const searchInput = el.querySelector('#lcp-search-input');
+    searchInput.addEventListener('input', (e) => {
+        searchQuery = String(e.target.value || '').trim();
+        renderPanelBody();
+    });
+
+    const collectCurrentBtn = el.querySelector('#lcp-collect-current-btn');
+    collectCurrentBtn.addEventListener('click', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const meta = resolveCurrentConversationMeta();
+        if (!meta || !meta.uuid) return;
+        collectCurrentBtn.disabled = true;
+        try {
+            await collectConversation({
+                id: meta.uuid,
+                title: meta.title,
+                project: meta.project,
+            });
+        } finally {
+            renderPanelHeaderActions();
+        }
+    });
+
+    const importPinnedBtn = el.querySelector('#lcp-import-pinned-btn');
+    importPinnedBtn.addEventListener('click', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        importPinnedBtn.disabled = true;
+        try {
+            await importAllPinnedConversations();
+        } finally {
+            renderPanelHeaderActions();
+        }
+    });
+
+    return panelEl;
+}
+
+function positionPanel() {
+    if (!panelEl || typeof document === 'undefined' || typeof window === 'undefined') return;
+
+    const dragBar = document.querySelector('div.shrink-0[style*="app-region: drag"], [style*="app-region: drag"]');
+    let topBase = 40;
+    if (dragBar) {
+        const r = dragBar.getBoundingClientRect();
+        if (r.height > 20 && r.bottom > 20 && r.bottom < 80) {
+            topBase = r.bottom;
+        }
+    }
+
+    const sidebar = document.querySelector('nav, aside, [data-testid="sidebar"], .bg-sidebar');
+    let leftBase = 0;
+    let widthBase = 256;
+    let bottomBase = window.innerHeight;
+    if (sidebar) {
+        const r = sidebar.getBoundingClientRect();
+        if (r.width > 150 && r.width < window.innerWidth * 0.5) {
+            leftBase = Math.max(0, r.left);
+            widthBase = r.width;
+            if (r.bottom > topBase + 100) {
+                bottomBase = r.bottom;
+            }
+        }
+    }
+
+    const top = Math.round(topBase);
+    const left = Math.round(leftBase);
+    const width = Math.round(Math.min(widthBase, Math.max(220, window.innerWidth - left)));
+    const height = Math.max(240, Math.round(bottomBase - top));
+
+    panelEl.style.top = `${top}px`;
+    panelEl.style.left = `${left}px`;
+    panelEl.style.width = `${width}px`;
+    panelEl.style.height = `${height}px`;
+    panelEl.style.maxHeight = `${height}px`;
+}
+
+function getDisplayItems() {
+    if (enrichedLoaded) {
+        return enrichedItems;
+    }
+    return collectionsState.favorites.map(fav => ({
+        id: fav.id,
+        title: fav.title || 'Untitled Conversation',
+        project: fav.project || 'General',
+        note: fav.note || '',
+        addedAt: fav.addedAt,
+        isRunning: false,
+        archived: false,
+        coldArchived: false,
+        localEvicted: false,
+        relativeTime: '',
+    }));
+}
+
+function renderPanelHeaderActions() {
+    if (!panelEl) return;
+    const countPill = panelEl.querySelector('#lcp-count-pill');
+    const collectCurrentBtn = panelEl.querySelector('#lcp-collect-current-btn');
+    const importPinnedBtn = panelEl.querySelector('#lcp-import-pinned-btn');
+
+    if (countPill) {
+        countPill.textContent = String(favoritesSet.size);
+    }
+
+    if (collectCurrentBtn) {
+        const currentUuid = getCurrentUrlUuid();
+        if (!currentUuid) {
+            collectCurrentBtn.disabled = true;
+            collectCurrentBtn.textContent = '+ 收藏当前';
+            collectCurrentBtn.title = '当前不在具体会话页面';
+        } else if (favoritesSet.has(currentUuid)) {
+            collectCurrentBtn.disabled = true;
+            collectCurrentBtn.textContent = '✓ 已收藏当前';
+            collectCurrentBtn.title = '当前会话已在收藏夹中';
+        } else {
+            collectCurrentBtn.disabled = false;
+            collectCurrentBtn.textContent = '+ 收藏当前';
+            collectCurrentBtn.title = `收藏当前会话 (${currentUuid.slice(0, 8)})`;
+        }
+    }
+
+    if (importPinnedBtn) {
+        const uncollectedPinned = collectUncollectedPinnedRows();
+        const n = uncollectedPinned.length;
+        importPinnedBtn.textContent = `导入已 Pin (${n})`;
+        importPinnedBtn.disabled = n === 0;
+    }
+}
+
+function applyProjectDotColor(projectName) {
+    if (!projectName || projectName === 'General' || !panelEl) return;
+    const cached = PROJECT_COLOR_CACHE.get(projectName);
+    if (cached !== undefined) {
+        if (cached) {
+            panelEl.querySelectorAll(`[data-lcp-dot-project="${CSS.escape ? CSS.escape(projectName) : projectName}"]`).forEach(dot => {
+                dot.style.backgroundColor = cached;
+            });
+        }
+        return;
+    }
+
+    PROJECT_COLOR_CACHE.set(projectName, null);
+    Promise.resolve(fetchThemeColor(projectName)).then(color => {
+        PROJECT_COLOR_CACHE.set(projectName, color || null);
+        if (!color || !panelEl || !isPanelOpen) return;
+        const dots = panelEl.querySelectorAll('[data-lcp-dot-project]');
+        for (const dot of dots) {
+            if (dot.getAttribute('data-lcp-dot-project') === projectName) {
+                dot.style.backgroundColor = color;
+            }
+        }
+    }).catch(() => {});
+}
+
+function renderPanelBody() {
+    if (!panelEl) return;
+    renderPanelHeaderActions();
+
+    const listEl = panelEl.querySelector('#lcp-list');
+    if (!listEl) return;
+
+    const allItems = getDisplayItems();
+    const q = searchQuery.toLowerCase();
+    const filtered = q
+        ? allItems.filter(item => {
+            const title = String(item.title || '').toLowerCase();
+            const project = String(item.project || '').toLowerCase();
+            const note = String(item.note || '').toLowerCase();
+            const id = String(item.id || '').toLowerCase();
+            return title.includes(q) || project.includes(q) || note.includes(q) || id.includes(q);
+        })
+        : allItems;
+
+    if (isListLoading && !enrichedLoaded && filtered.length === 0) {
+        listEl.innerHTML = `<div class="lcp-empty">正在加载收藏会话...</div>`;
+        return;
+    }
+
+    if (lastListError && filtered.length === 0) {
+        listEl.innerHTML = `<div class="lcp-empty" style="color: rgb(252, 165, 165);">加载失败: ${escapeHtml(lastListError)}</div>`;
+        return;
+    }
+
+    if (filtered.length === 0) {
+        listEl.innerHTML = q
+            ? `<div class="lcp-empty">没有匹配的收藏会话</div>`
+            : `<div class="lcp-empty">暂无收藏会话<br><span style="opacity:0.7;">可通过会话菜单 Collect 或上方按钮添加</span></div>`;
+        return;
+    }
+
+    const activeUrlUuid = getCurrentUrlUuid();
+    listEl.innerHTML = filtered.map(item => {
+        const proj = item.project || 'General';
+        const cachedColor = PROJECT_COLOR_CACHE.get(proj) || '';
+        const isCurrent = activeUrlUuid === item.id;
+        const statusPills = [];
+        if (item.isRunning) {
+            statusPills.push(`<span class="lcp-pill lcp-pill-running">Running</span>`);
+        }
+        if (item.coldArchived) {
+            if (item.localEvicted) {
+                statusPills.push(`<span class="lcp-pill lcp-pill-cold">☁️ 115</span>`);
+            } else {
+                statusPills.push(`<span class="lcp-pill lcp-pill-deep">📦 Deep</span>`);
+            }
+        } else if (item.archived) {
+            statusPills.push(`<span class="lcp-pill lcp-pill-archived">Archived</span>`);
+        }
+
+        return `
+            <div class="lcp-item ${isCurrent ? 'is-active' : ''}" data-lcp-uuid="${escapeHtml(item.id)}">
+                <div class="lcp-item-main">
+                    <div class="lcp-item-top">
+                        <span class="lcp-dot" data-lcp-dot-project="${escapeHtml(proj)}" style="${cachedColor ? `background-color:${escapeHtml(cachedColor)};` : ''}"></span>
+                        <span class="lcp-item-title" title="${escapeHtml(item.title || item.id)}">${escapeHtml(item.title || 'Untitled Conversation')}</span>
+                    </div>
+                    <div class="lcp-item-meta">
+                        <span class="lcp-project-badge" title="${escapeHtml(proj)}">${escapeHtml(proj)}</span>
+                        ${item.relativeTime ? `<span>${escapeHtml(item.relativeTime)}</span>` : ''}
+                        ${statusPills.join('')}
+                    </div>
+                </div>
+                <button type="button" class="lcp-remove-btn" data-lcp-remove="${escapeHtml(item.id)}" title="从收藏夹移出" aria-label="从收藏夹移出">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M18 6 6 18"></path>
+                        <path d="m6 6 12 12"></path>
+                    </svg>
+                </button>
+            </div>
+        `;
+    }).join('');
+
+    const seenProjects = new Set();
+    for (const item of filtered) {
+        const proj = item.project || 'General';
+        if (!seenProjects.has(proj)) {
+            seenProjects.add(proj);
+            applyProjectDotColor(proj);
+        }
+    }
+
+    listEl.querySelectorAll('.lcp-item').forEach(rowEl => {
+        rowEl.addEventListener('click', (e) => {
+            if (e.target.closest('[data-lcp-remove]')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const uuid = rowEl.getAttribute('data-lcp-uuid');
+            if (uuid) {
+                activateConversationFromPanel(uuid);
+            }
+        });
+    });
+
+    listEl.querySelectorAll('[data-lcp-remove]').forEach(btnEl => {
+        btnEl.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const uuid = btnEl.getAttribute('data-lcp-remove');
+            if (uuid) {
+                uncollectConversation(uuid);
+            }
+        });
+    });
+}
+
+async function fetchAndRenderCollectionList() {
+    if (!panelEl || typeof globalThis.fetch !== 'function') return;
+    const seq = ++listFetchSeq;
+    isListLoading = true;
+    lastListError = '';
+    renderPanelBody();
+
+    try {
+        const url = `${API_BASE}?action=list&nocache=1&_t=${Date.now()}`;
+        const res = await globalThis.fetch(url);
+        const data = await res.json();
+        if (seq !== listFetchSeq) return;
+
+        if (data && data.success) {
+            enrichedItems = Array.isArray(data.items) ? data.items : [];
+            enrichedLoaded = true;
+            lastListError = '';
+            // Filter enriched items against local favoritesSet in case a mutation occurred while fetching
+            enrichedItems = enrichedItems.filter(it => favoritesSet.has(normalizeUuid(it.id)));
+        } else {
+            lastListError = data?.error || '获取收藏列表失败';
+        }
+    } catch (err) {
+        if (seq !== listFetchSeq) return;
+        lastListError = err?.message || String(err);
+    } finally {
+        if (seq === listFetchSeq) {
+            isListLoading = false;
+            if (isPanelOpen) {
+                renderPanelBody();
+            }
+        }
+    }
+}
+
+export function toggleCollectionPanel(forceState = null) {
+    const el = ensurePanelElement();
+    if (!el) return false;
+
+    const nextOpen = forceState !== null ? Boolean(forceState) : !isPanelOpen;
+    isPanelOpen = nextOpen;
+
+    if (isPanelOpen) {
+        positionPanel();
+        el.style.display = 'flex';
+        renderPanelBody();
+        fetchAndRenderCollectionList();
+        const input = el.querySelector('#lcp-search-input');
+        if (input) {
+            setTimeout(() => {
+                if (isPanelOpen && input.isConnected) {
+                    input.focus();
+                }
+            }, 30);
+        }
+    } else {
+        el.style.display = 'none';
+    }
+
+    updateCollectionButtonBadge();
+    return isPanelOpen;
+}
+
+function closeContextMenu(menuEl) {
+    if (typeof document === 'undefined') return;
+    try {
+        const evt = new KeyboardEvent('keydown', {
+            key: 'Escape',
+            code: 'Escape',
+            keyCode: 27,
+            which: 27,
+            bubbles: true,
+            cancelable: true,
+        });
+        if (menuEl && menuEl.isConnected) {
+            menuEl.dispatchEvent(evt);
+        }
+        document.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Escape',
+            code: 'Escape',
+            keyCode: 27,
+            which: 27,
+            bubbles: true,
+            cancelable: true,
+        }));
+    } catch (_err) {}
+
+    setTimeout(() => {
+        if (menuEl && menuEl.isConnected && document.body) {
+            try {
+                document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+                document.body.click();
+            } catch (_err) {}
+        }
+    }, 0);
+}
+
+function resolveMenuConversationMeta(menuEl) {
+    if (!menuEl) return null;
+    const labelledBy = menuEl.getAttribute('aria-labelledby');
+    if (labelledBy && typeof document !== 'undefined') {
+        const ownerEl = document.getElementById(labelledBy);
+        const ownerRow = ownerEl ? ownerEl.closest(SIDEBAR_ROW_SELECTOR) : null;
+        if (ownerRow) {
+            const meta = extractRowMetadata(ownerRow);
+            if (meta && meta.uuid) return meta;
+        }
+    }
+
+    if (lastMenuTriggerConvo && lastMenuTriggerConvo.uuid) {
+        return lastMenuTriggerConvo;
+    }
+
+    return null;
+}
+
+function buildBookmarkSvg(filled) {
+    return filled
+        ? `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;color:rgb(251,191,36);"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>`
+        : `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>`;
+}
+
+export function shouldReuseNativePin(pinMenuItem, rowEl) {
+    if (!pinMenuItem) return false;
+    const pinText = (pinMenuItem.textContent || '').trim();
+    const rowIsPinned = rowEl?.getAttribute?.('data-pinned') === 'true';
+    return /\bpin\b/i.test(pinText) && !/\bunpin\b/i.test(pinText) && !rowIsPinned;
+}
+
+export function injectContextMenuCollectItem() {
+    if (typeof document === 'undefined') return;
+    const menus = document.querySelectorAll(CONTEXT_MENU_SELECTOR);
+    for (const menu of menus) {
+        const pinItem = menu.querySelector(PIN_MENU_ITEM_SELECTOR);
+        if (!pinItem) continue; // Strict scoping: only menus containing conversation-pin-menu-item
+
+        const meta = resolveMenuConversationMeta(menu);
+        if (!meta || !meta.uuid) continue;
+
+        const isCollected = favoritesSet.has(meta.uuid);
+        let collectItem = menu.querySelector(`[data-testid="${COLLECT_MENU_ITEM_TESTID}"]`);
+
+        if (!collectItem) {
+            collectItem = document.createElement('div');
+            collectItem.setAttribute('role', 'menuitem');
+            collectItem.setAttribute('tabindex', '-1');
+            collectItem.setAttribute('data-testid', COLLECT_MENU_ITEM_TESTID);
+            collectItem.className = pinItem.className
+                ? `${pinItem.className} hover:bg-secondary hover:text-foreground`
+                : 'agy-overlay-item flex items-center gap-2 px-2 py-1.5 text-sm rounded-md cursor-pointer select-none hover:bg-secondary hover:text-foreground';
+
+            collectItem.addEventListener('mouseenter', () => {
+                collectItem.setAttribute('data-highlighted', '');
+            });
+            collectItem.addEventListener('mouseleave', () => {
+                collectItem.removeAttribute('data-highlighted');
+            });
+            collectItem.addEventListener('pointerdown', (e) => {
+                e.stopPropagation();
+            });
+            collectItem.addEventListener('mousedown', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+            });
+            collectItem.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+
+                const activeUuid = normalizeUuid(collectItem.dataset.leviosaUuid || '');
+                if (!activeUuid) {
+                    closeContextMenu(menu);
+                    return;
+                }
+
+                const activeTitle = collectItem.dataset.leviosaTitle || '';
+                const activeProject = collectItem.dataset.leviosaProject || '';
+                const currentlyCollected = favoritesSet.has(activeUuid);
+
+                if (!currentlyCollected) {
+                    collectConversation({
+                        id: activeUuid,
+                        title: activeTitle,
+                        project: activeProject,
+                    });
+
+                    const livePinItem = menu.querySelector(PIN_MENU_ITEM_SELECTOR);
+                    const freshMeta = resolveMenuConversationMeta(menu);
+                    const candidateRow = freshMeta && freshMeta.uuid === activeUuid ? freshMeta.rowEl : null;
+                    const liveRow = (candidateRow && candidateRow.isConnected)
+                        ? candidateRow
+                        : document.querySelector(`${SIDEBAR_ROW_SELECTOR}[data-cascade-id="${activeUuid}"]`);
+
+                    if (shouldReuseNativePin(livePinItem, liveRow)) {
+                        livePinItem.click();
+                    } else {
+                        closeContextMenu(menu);
+                    }
+                } else {
+                    uncollectConversation(activeUuid);
+                    closeContextMenu(menu);
+                }
+            });
+        }
+
+        const nextState = isCollected ? 'collected' : 'uncollected';
+        if (collectItem.dataset.leviosaUuid !== meta.uuid) {
+            collectItem.dataset.leviosaUuid = meta.uuid;
+        }
+        if (collectItem.dataset.leviosaTitle !== (meta.title || '')) {
+            collectItem.dataset.leviosaTitle = meta.title || '';
+        }
+        if (collectItem.dataset.leviosaProject !== (meta.project || '')) {
+            collectItem.dataset.leviosaProject = meta.project || '';
+        }
+        if (collectItem.dataset.leviosaState !== nextState) {
+            collectItem.dataset.leviosaState = nextState;
+            collectItem.innerHTML = `${buildBookmarkSvg(isCollected)}<span>${isCollected ? 'Uncollect' : 'Collect'}</span>`;
+        }
+
+        if (pinItem.nextElementSibling !== collectItem) {
+            pinItem.insertAdjacentElement('afterend', collectItem);
+        }
+    }
+}
+
+export function initCollectionPanel() {
+    if (typeof window !== 'undefined') {
+        window.leviosaToggleCollectionPanel = toggleCollectionPanel;
+        window.leviosaSyncPinnedToBackend = syncPinnedToBackend;
+        window.leviosaCollectionPanelApi = {
+            initCollectionPanel,
+            toggleCollectionPanel,
+            syncPinnedToBackend,
+            getCollectedIdsSet,
+            collectConversation,
+            uncollectConversation,
+        };
+    }
+
+    if (initialized) return;
+    initialized = true;
+
+    ensureStyles();
+    ensurePanelElement();
+
+    // 1. Instant localStorage hydration + async authoritative backend hydration
+    collectionsState = loadLocalCollections();
+    rebuildFavoritesSet();
+    syncSidebarRowsVisibility();
+
+    hydrateFromBackend().catch(() => {});
+
+    // 2. Listen for external collection changes (e.g. history_view / archive_hook cleanup)
+    window.addEventListener('leviosa:collection-changed', (e) => {
+        const detail = e && e.detail ? e.detail : {};
+        if (detail.source === 'collection_panel') return;
+
+        if (detail.removedUuid) {
+            const norm = normalizeUuid(detail.removedUuid);
+            if (norm && favoritesSet.has(norm)) {
+                uncollectConversation(norm, {
+                    skipBackend: true,
+                    silentEvent: true,
+                    skipRefresh: true,
+                });
+            } else {
+                syncSidebarRowsVisibility();
+            }
+            if (isPanelOpen) {
+                fetchAndRenderCollectionList();
+            }
+            return;
+        }
+
+        hydrateFromBackend({ force: true }).catch(() => {});
+    });
+
+    // 3. Track menu trigger row on pointerdown/mousedown/contextmenu (capture)
+    const recordMenuTrigger = (e) => {
+        const target = e && e.target;
+        if (!target || typeof target.closest !== 'function') return;
+        const row = target.closest(SIDEBAR_ROW_SELECTOR);
+        if (row) {
+            const meta = extractRowMetadata(row);
+            if (meta && meta.uuid) {
+                lastMenuTriggerConvo = meta;
+            }
+        }
+    };
+    document.addEventListener('pointerdown', recordMenuTrigger, true);
+    document.addEventListener('mousedown', recordMenuTrigger, true);
+    document.addEventListener('contextmenu', recordMenuTrigger, true);
+
+    // 4. Close panel on Esc / outside click; clear activatedFromPanelUuid on explicit navigation clicks
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && isPanelOpen) {
+            toggleCollectionPanel(false);
+        }
+    });
+
+    document.addEventListener('click', (e) => {
+        const target = e && e.target;
+        if (!target || typeof target.closest !== 'function') return;
+
+        if (isPanelOpen) {
+            if (!target.closest(`#${PANEL_ID}`) && !target.closest('#leviosa-collection-button')) {
+                toggleCollectionPanel(false);
+            }
+        }
+
+        if (activatedFromPanelUuid) {
+            const clickedNewBtn = target.closest('[data-testid="new-conversation-button"], a[href="/"]');
+            const clickedSidebarRow = target.closest(SIDEBAR_ROW_SELECTOR);
+            if (clickedNewBtn) {
+                activatedFromPanelUuid = null;
+                activationConfirmed = false;
+                syncSidebarRowsVisibility();
+            } else if (clickedSidebarRow && !target.closest(`#${PANEL_ID}`)) {
+                const clickedUuid = normalizeUuid(extractCascadeIdFromRow(clickedSidebarRow));
+                if (clickedUuid && clickedUuid !== activatedFromPanelUuid) {
+                    activatedFromPanelUuid = null;
+                    activationConfirmed = false;
+                    syncSidebarRowsVisibility();
+                }
+            }
+        }
+    }, true);
+
+    window.addEventListener('popstate', () => {
+        syncSidebarRowsVisibility();
+    });
+
+    window.addEventListener('resize', () => {
+        if (isPanelOpen) positionPanel();
+    });
+
+    // 5. Persistent MutationObserver (never disconnects) throttled via rAF
+    const scheduleDomSync = () => {
+        if (domSyncRafId) return;
+        domSyncRafId = requestAnimationFrame(() => {
+            domSyncRafId = null;
+            syncSidebarRowsVisibility();
+            injectContextMenuCollectItem();
+            if (isPanelOpen) {
+                renderPanelHeaderActions();
+            }
+            schedulePinnedSync();
+        });
+    };
+
+    const observer = new MutationObserver(() => {
+        scheduleDomSync();
+    });
+    observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-pinned', 'data-selected', 'data-cascade-id'],
+    });
+
+    // Initial sync & pinned snapshot sync
+    syncSidebarRowsVisibility();
+    injectContextMenuCollectItem();
+    schedulePinnedSync();
+}

@@ -28,6 +28,37 @@ function isStrictUuid(id) {
     return typeof id === 'string' && STRICT_UUID_RE.test(id);
 }
 
+function loadConversationCollectionsHelper() {
+    const candidates = [
+        './conversation_collections_api',
+        './conversation_collections_api_task_118'
+    ];
+    for (const modPath of candidates) {
+        try {
+            const resolved = require.resolve(modPath);
+            const mod = require(resolved);
+            if (mod && typeof mod.removeFromFavorites === 'function') {
+                return mod;
+            }
+        } catch (_err) {
+            // Try next candidate
+        }
+    }
+    return null;
+}
+
+function safeRemoveUuidFromFavorites(uuid) {
+    if (!isStrictUuid(uuid)) return false;
+    try {
+        const helper = loadConversationCollectionsHelper();
+        if (!helper) return false;
+        const res = helper.removeFromFavorites(uuid);
+        return Boolean(res && res.removed);
+    } catch (_err) {
+        return false;
+    }
+}
+
 function formatRelativeTime(dateStr) {
     if (!dateStr) return '';
     try {
@@ -1010,7 +1041,7 @@ module.exports = async function(query = {}) {
                 execFileSync('sqlite3', [dbPath, insertSql], { stdio: ['ignore', 'pipe', 'ignore'] });
             }
 
-            // 若执行归档，顺便触发 brain 的浅层压缩清理与 archive_index.json 同步
+            // 若执行归档，顺便触发 brain 的浅层压缩清理与 archive_index.json 同步，并自动从收藏夹移除
             if (action === 'archive') {
                 const title = query.title || '';
                 const project = query.project || '';
@@ -1026,6 +1057,8 @@ module.exports = async function(query = {}) {
                 } catch (e) {
                     console.warn('[Archive] shallow clean warning:', e.message);
                 }
+                const removedFromCollection = safeRemoveUuidFromFavorites(uuid);
+                return { success: true, action, uuid, removedFromCollection };
             }
 
             return { success: true, action, uuid };
@@ -1079,7 +1112,8 @@ module.exports = async function(query = {}) {
             `;
             execFileSync('sqlite3', [dbPath, deleteSql], { stdio: ['ignore', 'pipe', 'ignore'] });
 
-            return { success: true, action: 'delete', uuid };
+            const removedFromCollection = safeRemoveUuidFromFavorites(uuid);
+            return { success: true, action: 'delete', uuid, removedFromCollection };
         } catch (err) {
             return { success: false, error: err.message };
         }

@@ -82,16 +82,23 @@ export function initHistoryView() {
  * 优先级 1: 紧跟在原生 [data-testid="history-button"] / a[href="/history"] 之后
  * 优先级 2 (降级): 紧跟在 [data-testid="new-conversation-button"] / a[href="/"] 之后
  */
-function injectSidebarButton() {
+export function injectSidebarButton() {
+    const existingRow = document.getElementById('leviosa-history-row');
     const existingCustomBtn = document.getElementById('leviosa-history-button');
+    const existingCollectionBtn = document.getElementById('leviosa-collection-button');
     const origHistoryBtn = document.querySelector('[data-testid="history-button"], a[href="/history"]');
     if (
+        existingRow &&
+        existingRow.isConnected &&
         existingCustomBtn &&
-        existingCustomBtn.isConnected &&
+        existingCollectionBtn &&
+        existingRow.contains(existingCustomBtn) &&
+        existingRow.contains(existingCollectionBtn) &&
+        existingCustomBtn.nextElementSibling === existingCollectionBtn &&
         (!origHistoryBtn || origHistoryBtn.style.display === 'none') &&
         (
-            (origHistoryBtn && existingCustomBtn.previousElementSibling === origHistoryBtn) ||
-            (!origHistoryBtn && existingCustomBtn.previousElementSibling?.matches?.('[data-testid="new-conversation-button"], a[href="/"]'))
+            (origHistoryBtn && existingRow.previousElementSibling === origHistoryBtn) ||
+            (!origHistoryBtn && existingRow.previousElementSibling?.matches?.('[data-testid="new-conversation-button"], a[href="/"]'))
         )
     ) {
         return;
@@ -113,8 +120,6 @@ function injectSidebarButton() {
 
     if (!targetAnchor) return;
 
-    let customBtn = document.getElementById('leviosa-history-button');
-
     const buttonHtml = `
         <span class="shrink-0 flex items-center">
             <!-- 官方原始历史时钟图标 -->
@@ -125,34 +130,73 @@ function injectSidebarButton() {
         <span class="truncate text-sm flex-1 text-left">Conversation History <span class="text-amber-500 font-normal">⚡</span></span>
     `;
 
-    // 如果按钮已存在，但位置不对或图标需热更新，则同步更新
-    if (customBtn) {
-        if (customBtn.previousElementSibling !== targetAnchor) {
-            targetAnchor.insertAdjacentElement('afterend', customBtn);
-        }
-        if (!customBtn.querySelector('path[d^="M479.23"]')) {
-            customBtn.innerHTML = buttonHtml;
-        }
-        return;
+    const rowContainer = existingRow || document.createElement('div');
+    rowContainer.id = 'leviosa-history-row';
+    rowContainer.className = 'flex items-center gap-1 w-full';
+    if (rowContainer.previousElementSibling !== targetAnchor) {
+        targetAnchor.insertAdjacentElement('afterend', rowContainer);
     }
 
-    // 创建全新按钮
-    customBtn = document.createElement('a');
-    customBtn.id = 'leviosa-history-button';
-    customBtn.setAttribute('data-testid', 'leviosa-history-button');
-    customBtn.setAttribute('role', 'button');
-    customBtn.setAttribute('tabindex', '0');
-    customBtn.className = `inline-flex items-center font-medium transition-colors select-none outline-none cursor-pointer disabled:opacity-50 flex-grow w-full justify-start font-normal h-8 min-w-0 gap-1.5 px-2 py-1 rounded-lg bg-transparent text-secondary-foreground hover:bg-sidebar-muted hover:text-foreground`;
+    let customBtn = existingCustomBtn;
+    if (!customBtn) {
+        customBtn = document.createElement('a');
+        customBtn.id = 'leviosa-history-button';
+        customBtn.setAttribute('data-testid', 'leviosa-history-button');
+        customBtn.setAttribute('role', 'button');
+        customBtn.setAttribute('tabindex', '0');
+        customBtn.innerHTML = buttonHtml;
+        customBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleHistoryView();
+        });
+    } else if (!customBtn.querySelector('path[d^="M479.23"]')) {
+        customBtn.innerHTML = buttonHtml;
+    }
+    customBtn.className = `inline-flex items-center transition-colors select-none outline-none cursor-pointer disabled:opacity-50 flex-1 min-w-0 justify-start h-8 gap-1.5 px-2 py-1 rounded-lg hover:bg-sidebar-muted hover:text-foreground ${
+        isOpen ? 'bg-sidebar-secondary text-foreground font-medium' : 'bg-transparent text-secondary-foreground font-normal'
+    }`;
 
-    customBtn.innerHTML = buttonHtml;
+    if (customBtn.parentElement !== rowContainer || rowContainer.firstElementChild !== customBtn) {
+        rowContainer.prepend(customBtn);
+    }
 
-    customBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        toggleHistoryView();
-    });
+    let collectionBtn = existingCollectionBtn;
+    if (!collectionBtn) {
+        collectionBtn = document.createElement('button');
+        collectionBtn.id = 'leviosa-collection-button';
+        collectionBtn.type = 'button';
+        collectionBtn.setAttribute('data-testid', 'leviosa-collection-button');
+        collectionBtn.setAttribute('title', '对话收藏夹');
+        collectionBtn.setAttribute('aria-label', '对话收藏夹');
+        collectionBtn.className = 'inline-flex items-center justify-center shrink-0 h-8 px-2 gap-1 rounded-lg bg-transparent text-secondary-foreground hover:bg-sidebar-muted hover:text-foreground transition-colors select-none outline-none cursor-pointer relative';
+        collectionBtn.innerHTML = `
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+            </svg>
+            <span id="leviosa-collection-badge" class="text-[10px] leading-none font-semibold px-1 py-0.5 rounded-full" style="display:none;background:rgba(245,158,11,0.18);color:rgb(251,191,36);border:1px solid rgba(245,158,11,0.35);">0</span>
+        `;
+        collectionBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            window.leviosaToggleCollectionPanel?.();
+        });
+    }
 
-    targetAnchor.insertAdjacentElement('afterend', customBtn);
+    if (customBtn.nextElementSibling !== collectionBtn) {
+        customBtn.insertAdjacentElement('afterend', collectionBtn);
+    }
+
+    try {
+        const idsSet = window.leviosaCollectionPanelApi?.getCollectedIdsSet?.();
+        if (idsSet) {
+            const badge = collectionBtn.querySelector('#leviosa-collection-badge');
+            if (badge) {
+                badge.textContent = String(idsSet.size);
+                badge.style.display = idsSet.size > 0 ? 'inline-flex' : 'none';
+            }
+        }
+    } catch (_err) {}
 }
 
 /**
@@ -243,6 +287,14 @@ function ensureHistoryContainer() {
         /* 隐藏官方原始历史按钮，由 Leviosa 历史入口无缝接管 */
         [data-testid="history-button"], a[href="/history"] {
             display: none !important;
+        }
+
+        #leviosa-history-row,
+        #leviosa-history-row *,
+        #leviosa-collection-button,
+        #leviosa-collection-button * {
+            -webkit-app-region: no-drag !important;
+            app-region: no-drag !important;
         }
     `;
 
@@ -403,6 +455,9 @@ function ensureHistoryContainer() {
             const currParam = currUuid ? `&currentUuid=${encodeURIComponent(currUuid)}` : '';
 
             try {
+                try {
+                    await window.leviosaSyncPinnedToBackend?.();
+                } catch (_syncErr) {}
                 const scanRes = await fetch(`${API_BASE}?action=auto_lifecycle&dryRun=true&force=true&nocache=1${currParam}`);
                 const scanData = await scanRes.json();
 
@@ -896,8 +951,13 @@ function renderHistoryList(data) {
                 return;
             }
 
-            navigateToConversation(convoId);
+            // 先关闭历史大厅再执行路由跳转，防止旧会话路由异常阻塞面板关闭
             toggleHistoryView(false);
+            try {
+                navigateToConversation(convoId);
+            } catch (navErr) {
+                console.warn('[HistoryView] navigateToConversation error:', navErr);
+            }
         };
 
         if (link) {
@@ -937,6 +997,12 @@ function renderHistoryList(data) {
 
             btn.disabled = true;
             btn.style.opacity = '0.4';
+            const parentRow = btn.closest('[data-leviosa-convo-id]');
+            const timeSpan = parentRow ? parentRow.querySelector('.group-hover\\:opacity-0 span.text-xs') : null;
+            const origTimeText = timeSpan ? timeSpan.textContent : '';
+            if (action === 'restore_deep' && timeSpan) {
+                timeSpan.textContent = 'Restoring...';
+            }
 
             try {
                 const params = new URLSearchParams({
@@ -948,18 +1014,30 @@ function renderHistoryList(data) {
                 const res = await fetch(`${API_BASE}?${params.toString()}`);
                 const result = await res.json();
                 if (result.success) {
-                    await fetchAndRenderHistory();
+                    if (action === 'archive' || action === 'delete') {
+                        window.dispatchEvent(new CustomEvent('leviosa:collection-changed', {
+                            detail: { removedUuid: uuid, reason: action, source: 'history_view' }
+                        }));
+                    }
                     if (action === 'restore_deep' && navigateAfterRestore) {
-                        navigateToConversation(uuid);
                         toggleHistoryView(false);
+                        try {
+                            navigateToConversation(uuid);
+                        } catch (navErr) {
+                            console.warn('[HistoryView] navigateToConversation error after restore:', navErr);
+                        }
+                    } else {
+                        await fetchAndRenderHistory();
                     }
                 } else {
                     alert(`操作失败: ${result.error || '未知错误'}`);
+                    if (timeSpan) timeSpan.textContent = origTimeText;
                     btn.disabled = false;
                     btn.style.opacity = '';
                 }
             } catch (err) {
                 alert(`网络请求异常: ${err.message}`);
+                if (timeSpan) timeSpan.textContent = origTimeText;
                 btn.disabled = false;
                 btn.style.opacity = '';
             }
