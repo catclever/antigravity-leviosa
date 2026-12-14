@@ -982,13 +982,24 @@ function ensureStyles() {
             z-index: 99997;
             display: none;
             flex-direction: column;
-            background: rgba(15, 17, 23, 0.90);
-            backdrop-filter: blur(24px) saturate(165%);
-            -webkit-backdrop-filter: blur(24px) saturate(165%);
+            background-image:
+                linear-gradient(
+                    color-mix(in srgb, var(--my-custom-theme-color, #1e1e1e) 75%, transparent),
+                    color-mix(in srgb, var(--my-custom-theme-color, #1e1e1e) 75%, transparent)
+                ),
+                linear-gradient(135deg, transparent 0%, rgba(0, 0, 0, 0.05) 40%),
+                var(--antigravity-bg) !important;
+            background-size: cover !important;
+            background-position: center !important;
+            background-repeat: no-repeat !important;
+            background-attachment: fixed !important;
+            background-color: transparent !important;
+            backdrop-filter: blur(2px) !important;
+            -webkit-backdrop-filter: blur(2px) !important;
             border-top: 1px solid rgba(255, 255, 255, 0.08);
-            border-right: 1px solid rgba(255, 255, 255, 0.14);
+            border-right: 1px solid rgba(255, 255, 255, 0.10);
             border-radius: 0 8px 0 0;
-            box-shadow: 8px 0 28px rgba(0, 0, 0, 0.45);
+            box-shadow: inset 1px 0 0 0 rgba(255, 255, 255, 0.05), 8px 0 28px rgba(0, 0, 0, 0.35);
             color: #e5e7eb;
             overflow: hidden;
             font-family: inherit;
