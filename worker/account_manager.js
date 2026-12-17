@@ -163,6 +163,19 @@ async function getProxyListAsync() {
     return list;
 }
 
+/**
+ * BUG-FIX (fix_quota_query_failures_124):
+ * 1. Problem: `5000ms` default `timeoutMs` in `sendHttpRequest` aborted OAuth token refresh
+ *    (`oauth2.googleapis.com/token`) and quota summary (`retrieveUserQuotaSummary`) requests
+ *    that legitimately take 5.0-6.0s over proxy/direct links, silently failing inside
+ *    `Promise.allSettled` in `action=refresh_quota`.
+ * 2. Resolution: Raise `sendHttpRequest` default `timeoutMs` from `5000` to `12000`, pass explicit
+ *    `timeoutMs: 12000` from `fetchAccountQuota` to both OAuth refresh and `QUOTA_SUMMARY_URL`,
+ *    throw on non-200/invalid quota payloads to preserve cached `account.quota`, and expose
+ *    `refreshed_count`, `error_count`, and `errors` in `action=refresh_quota`.
+ * 3. Caveat: Preserve proxy-then-direct fallback order (`getProxyListAsync`) and `normalizeEmail`
+ *    strictness; never restart `language_server` during quota refresh.
+ */
 function sendHttpRequest(targetUrl, options = {}, postData = null, proxyStr = null) {
     return new Promise((resolve, reject) => {
         const dest = new URL(targetUrl);
@@ -170,7 +183,7 @@ function sendHttpRequest(targetUrl, options = {}, postData = null, proxyStr = nu
         if (!headers['Host'] && !headers['host']) {
             headers['Host'] = dest.hostname;
         }
-        const timeoutMs = options.timeoutMs || 5000;
+        const timeoutMs = options.timeoutMs || 12000;
 
         let settled = false;
         let activeHandle = null;
@@ -973,7 +986,19 @@ function extractBucketFraction(bucket) {
     return null;
 }
 
-async function fetchAccountQuota(accountFilePath) {
+/**
+ * BUG-FIX (fix_quota_query_failures_124):
+ * 1. Problem: Implicit 5s timeout aborted OAuth/quota requests (>5s), and non-200 or malformed
+ *    `retrieveUserQuotaSummary` responses fell through and overwrote cached `account.quota`
+ *    with all-null fractions.
+ * 2. Resolution: Pass explicit `timeoutMs` (default `12000`) to `refreshOAuthToken` and
+ *    `QUOTA_SUMMARY_URL`, and throw a descriptive `Error` when `access_token` is missing,
+ *    `summaryRes.statusCode !== 200`, or `summaryData.groups` is missing/invalid so valid
+ *    cached quota is never clobbered.
+ * 3. Caveat: Keep proxy-then-direct fallback order and email normalization intact; never
+ *    restart `language_server` on quota refresh.
+ */
+async function fetchAccountQuota(accountFilePath, reqOptions = {}) {
     if (!accountFilePath || !fs.existsSync(accountFilePath)) return null;
     let account;
     try {
@@ -983,9 +1008,16 @@ async function fetchAccountQuota(accountFilePath) {
     }
     if (!account || !account.refresh_token) return null;
 
-    const tokenRes = await refreshOAuthToken(account.refresh_token, account.client_type || "consumer");
+    const timeoutMs = reqOptions.timeoutMs || 12000;
+    const internals = (typeof handler !== "undefined" && handler && handler._internals) ? handler._internals : {};
+    const refreshTokenFn = reqOptions.refreshOAuthToken || internals.refreshOAuthToken || refreshOAuthToken;
+    const requestFn = reqOptions.requestWithFallback || internals.requestWithFallback || requestWithFallback;
+
+    const tokenRes = await refreshTokenFn(account.refresh_token, account.client_type || "consumer", { timeoutMs });
     const accessToken = tokenRes && tokenRes.access_token;
-    if (!accessToken) return null;
+    if (!accessToken) {
+        throw new Error(`OAuth token refresh returned no access_token for ${account.email || path.basename(accountFilePath)}`);
+    }
 
     const authMethod = account.client_type || "consumer";
     const headers = {
@@ -995,17 +1027,27 @@ async function fetchAccountQuota(accountFilePath) {
         "X-Goog-Request-Reason": "aidev_client"
     };
 
-    const summaryRes = await requestWithFallback(
+    const summaryRes = await requestFn(
         QUOTA_SUMMARY_URL,
-        { method: "POST", headers },
+        { method: "POST", headers, timeoutMs },
         JSON.stringify({ project: "aicode-consumers" })
     );
 
+    if (!summaryRes || summaryRes.statusCode !== 200) {
+        const status = summaryRes ? summaryRes.statusCode : "no_response";
+        const snippet = summaryRes && summaryRes.body ? String(summaryRes.body).slice(0, 200) : "";
+        throw new Error(`retrieveUserQuotaSummary failed (${status})${snippet ? `: ${snippet}` : ""}`);
+    }
+
     let summaryData = null;
-    if (summaryRes && summaryRes.statusCode === 200) {
-        try {
-            summaryData = JSON.parse(summaryRes.body);
-        } catch (e) {}
+    try {
+        summaryData = JSON.parse(summaryRes.body);
+    } catch (e) {
+        throw new Error(`retrieveUserQuotaSummary returned invalid JSON: ${e.message}`);
+    }
+
+    if (!summaryData || !Array.isArray(summaryData.groups)) {
+        throw new Error("retrieveUserQuotaSummary response missing groups array");
     }
 
     let geminiWeeklyFraction = null;
@@ -1195,21 +1237,51 @@ const handler = async function(query = {}) {
                 ensureAccountsDir();
                 const active = getActiveAccountInfo();
                 const targetEmail = normalizeEmail(query.email);
+                const fetchQuotaFn = handler._internals?.fetchAccountQuota || fetchAccountQuota;
+                let refreshedCount = 0;
+                let errorCount = 0;
+                const errors = [];
 
                 if (targetEmail) {
                     const targetFile = findAccountFile(targetEmail);
                     if (!targetFile || !fs.existsSync(targetFile)) {
                         return { success: false, error: `Account ${targetEmail} not found in archives` };
                     }
-                    await fetchAccountQuota(targetFile);
+                    const quota = await fetchQuotaFn(targetFile);
+                    if (quota) {
+                        refreshedCount = 1;
+                    }
                 } else {
                     const files = fs.readdirSync(ACCOUNTS_DIR).filter(f => f.endsWith(".json") && f !== "oauth_clients.json");
-                    await Promise.allSettled(
-                        files.map(f => fetchAccountQuota(path.join(ACCOUNTS_DIR, f)))
+                    const settled = await Promise.allSettled(
+                        files.map(f => fetchQuotaFn(path.join(ACCOUNTS_DIR, f)))
                     );
+                    for (let i = 0; i < settled.length; i++) {
+                        const res = settled[i];
+                        const fileName = files[i];
+                        const fallbackEmail = fileName.replace(/\.json$/i, "");
+                        if (res.status === "fulfilled") {
+                            if (res.value) {
+                                refreshedCount++;
+                            }
+                        } else {
+                            errorCount++;
+                            if (errors.length < 20) {
+                                errors.push({
+                                    email: fallbackEmail,
+                                    error: res.reason?.message || String(res.reason || "Unknown error")
+                                });
+                            }
+                        }
+                    }
                 }
 
-                return readSortedAccountsList(active);
+                return {
+                    ...readSortedAccountsList(active),
+                    refreshed_count: refreshedCount,
+                    error_count: errorCount,
+                    errors
+                };
             }
 
             case "get_oauth_status": {
@@ -1463,6 +1535,9 @@ const handler = async function(query = {}) {
 handler._internals = {
     getProxyListAsync,
     sendHttpRequest,
+    requestWithFallback,
+    refreshOAuthToken,
+    fetchAccountQuota,
     readJetskiStoredToken,
     writeJetskiStoredToken,
     enrichActiveAccountProfile,

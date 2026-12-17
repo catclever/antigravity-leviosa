@@ -484,6 +484,82 @@ export function normalizeQuotaSummary(rawResponse, fallbackModelOptions = [], no
     };
 }
 
+/**
+ * BUG-FIX (fix_quota_query_failures_124):
+ * 1. Problem: Calling `freshProvider.refreshModels()` right before `retrieveUserQuotaSummary(true)`
+ *    caused the Antigravity frontend/LS to cancel the user quota RPC context with
+ *    `ConnectError: [internal] internal: context canceled`, making `fetchAndRenderQuota`
+ *    silently fall back to `modelOptions`-only `"Quota XX% left"` without Weekly/5h buckets.
+ * 2. Resolution: Never invoke `refreshModels()` before/alongside `retrieveUserQuotaSummary`;
+ *    retry once with `retrieveUserQuotaSummary(false)` if `forceRefresh=true` throws or yields
+ *    empty groups; and preserve any existing `source === 'native'` cache instead of overwriting
+ *    it with a degraded `source === 'fallback'` snapshot when the live RPC fails.
+ * 3. Caveat: Never trigger `refreshModels()` in the same turn as `retrieveUserQuotaSummary`.
+ */
+export async function fetchQuotaSummaryWithFallback(cloudCodeService, { forceRefresh = false } = {}) {
+    if (!cloudCodeService || typeof cloudCodeService.retrieveUserQuotaSummary !== 'function') {
+        return { rawResponse: null, rpcFailed: true };
+    }
+
+    const hasValidGroups = (res) => {
+        const payload = res?.response || res || null;
+        return Boolean(payload && Array.isArray(payload.groups) && payload.groups.length > 0);
+    };
+
+    let rawResponse = null;
+    let rpcFailed = false;
+    try {
+        rawResponse = await cloudCodeService.retrieveUserQuotaSummary(Boolean(forceRefresh));
+    } catch (_err) {
+        rawResponse = null;
+        rpcFailed = true;
+    }
+
+    if (forceRefresh && !hasValidGroups(rawResponse)) {
+        try {
+            const fallbackRes = await cloudCodeService.retrieveUserQuotaSummary(false);
+            if (hasValidGroups(fallbackRes)) {
+                return { rawResponse: fallbackRes, rpcFailed: false };
+            }
+            rawResponse = null;
+            rpcFailed = true;
+        } catch (_err) {
+            rawResponse = null;
+            rpcFailed = true;
+        }
+    } else if (!hasValidGroups(rawResponse)) {
+        rawResponse = null;
+        rpcFailed = true;
+    }
+
+    return {
+        rawResponse,
+        rpcFailed,
+    };
+}
+
+export function resolveQuotaSummaryUpdate(nextSummary, existingCache = null) {
+    if (nextSummary?.source !== 'native' && existingCache?.summary?.source === 'native') {
+        return {
+            summaryToRender: existingCache.summary,
+            shouldUpdateCache: false,
+            preservedNativeCache: true,
+        };
+    }
+    if (nextSummary && Array.isArray(nextSummary.groups) && nextSummary.groups.length > 0) {
+        return {
+            summaryToRender: nextSummary,
+            shouldUpdateCache: true,
+            preservedNativeCache: false,
+        };
+    }
+    return {
+        summaryToRender: null,
+        shouldUpdateCache: false,
+        preservedNativeCache: false,
+    };
+}
+
 export function computeSideBySideQuotaPos(
     searchRect,
     viewport,
@@ -1634,6 +1710,87 @@ export function recordRecentPref(prefs, entryKey) {
     };
 }
 
+/**
+ * Bug Fix (model_search_disk_persistence_101):
+ * 1. Problem fixed: Antigravity Language Server binds a new dynamic local port
+ *    (`https://127.0.0.1:<port>`) on every launch. Because `localStorage` is Origin-scoped
+ *    (scheme + host + port), starred (`pinned`) and recent (`recent`) model preferences were
+ *    isolated to the dead previous port's Origin and lost after every restart.
+ * 2. Resolution: Dual-layer persistence pairing `localStorage` as an instant L1 cache with
+ *    atomic disk storage (`~/.gemini/antigravity/model_search_prefs.json`) served by the
+ *    TaiChi Node worker (`model_search_prefs_api`). Includes automatic one-time migration from
+ *    `localStorage` to disk when the disk file does not exist yet, plus a `prefsMutationSeq`
+ *    sequence guard so in-flight hydration cannot overwrite newer user pin/select mutations.
+ * 3. Caveat: Never rely solely on renderer `localStorage` for cross-restart persistent state
+ *    in Antigravity; keep `MAX_PINNED`/`MAX_RECENT` and `normalizePrefs` aligned with the worker.
+ */
+export const MODEL_SEARCH_PREFS_API_ENDPOINT =
+    'http://127.0.0.1:9216/api/script/apps/com.google.antigravity/worker/model_search_prefs_api';
+
+export function encodePrefsPayloadB64Url(prefs) {
+    const normalized = normalizePrefs(prefs);
+    const jsonStr = JSON.stringify(normalized);
+    const bytes = new TextEncoder().encode(jsonStr);
+    let binary = '';
+    const chunkLen = 8192;
+    for (let i = 0; i < bytes.length; i += chunkLen) {
+        const slice = bytes.subarray(i, Math.min(i + chunkLen, bytes.length));
+        for (let j = 0; j < slice.length; j++) {
+            binary += String.fromCharCode(slice[j]);
+        }
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export async function fetchRemotePrefs(fetchImpl = globalThis.fetch) {
+    if (typeof fetchImpl !== 'function') {
+        return { ok: false, exists: false, prefs: { pinned: [], recent: [] } };
+    }
+    try {
+        const url = `${MODEL_SEARCH_PREFS_API_ENDPOINT}?action=get&nocache=1&_t=${Date.now()}`;
+        const res = await fetchImpl(url);
+        if (!res || !res.ok) {
+            return { ok: false, exists: false, prefs: { pinned: [], recent: [] } };
+        }
+        const data = await res.json();
+        if (!data || data.success !== true) {
+            return { ok: false, exists: false, prefs: { pinned: [], recent: [] } };
+        }
+        return {
+            ok: true,
+            exists: Boolean(data.exists),
+            prefs: normalizePrefs(data.prefs),
+        };
+    } catch (_err) {
+        return { ok: false, exists: false, prefs: { pinned: [], recent: [] } };
+    }
+}
+
+export async function saveRemotePrefs(prefs, fetchImpl = globalThis.fetch) {
+    const normalized = normalizePrefs(prefs);
+    if (typeof fetchImpl !== 'function') {
+        return { ok: false, prefs: normalized };
+    }
+    try {
+        const payloadB64 = encodePrefsPayloadB64Url(normalized);
+        const url = `${MODEL_SEARCH_PREFS_API_ENDPOINT}?action=save&nocache=1&_t=${Date.now()}&payload_b64=${encodeURIComponent(payloadB64)}`;
+        const res = await fetchImpl(url);
+        if (!res || !res.ok) {
+            return { ok: false, prefs: normalized };
+        }
+        const data = await res.json();
+        if (!data || data.success !== true) {
+            return { ok: false, prefs: normalized };
+        }
+        return {
+            ok: true,
+            prefs: normalizePrefs(data.prefs || normalized),
+        };
+    } catch (_err) {
+        return { ok: false, prefs: normalized };
+    }
+}
+
 // ============================================================================
 // React Fiber Extraction & Official Selection Bridge
 // ============================================================================
@@ -2710,7 +2867,42 @@ export function initModelSearch() {
     let activeProvider = null;
     let activeCatalog = null;
     let prefs = loadPrefs();
+    let prefsHydratedFromDisk = false;
+    let prefsHydrationPromise = null;
+    let prefsMutationSeq = 0;
     let searchQuery = '';
+
+    function hydratePrefsFromDisk({ force = false } = {}) {
+        if (!force && prefsHydrationPromise) return prefsHydrationPromise;
+        const startSeq = prefsMutationSeq;
+        const run = (async () => {
+            const res = await fetchRemotePrefs();
+            if (!res.ok) return prefs;
+            prefsHydratedFromDisk = true;
+            if (prefsMutationSeq !== startSeq) {
+                return prefs;
+            }
+            if (res.exists) {
+                const hasDiskPrefs = res.prefs.pinned.length > 0 || res.prefs.recent.length > 0;
+                const hasLocalPrefs = prefs.pinned.length > 0 || prefs.recent.length > 0;
+                if (hasDiskPrefs || !hasLocalPrefs) {
+                    prefs = savePrefs(res.prefs);
+                    if (isOpen && !searchQuery.trim()) {
+                        renderBody({ preserveScroll: true });
+                    }
+                }
+            } else if (prefs.pinned.length > 0 || prefs.recent.length > 0) {
+                await saveRemotePrefs(prefs);
+            }
+            return prefs;
+        })().finally(() => {
+            if (prefsHydrationPromise === run) {
+                prefsHydrationPromise = null;
+            }
+        });
+        prefsHydrationPromise = run;
+        return run;
+    }
     let navItems = [];
     let focusedRowIdx = -1;
     let focusedPillIdx = 0;
@@ -3225,6 +3417,15 @@ export function initModelSearch() {
         }
     }
 
+    /**
+     * BUG-FIX (fix_quota_query_failures_124):
+     * 1. Problem: `freshProvider.refreshModels()` canceled `retrieveUserQuotaSummary(true)`
+     *    (`ConnectError: context canceled`), degrading the popover to `"Quota XX% left"`.
+     * 2. Resolution: Removed `refreshModels()` call, delegated RPC + single `false` retry to
+     *    `fetchQuotaSummaryWithFallback`, and preserved existing native Weekly+5h cache via
+     *    `resolveQuotaSummaryUpdate` whenever live RPC fails.
+     * 3. Caveat: Never trigger `refreshModels()` in the same turn as `retrieveUserQuotaSummary`.
+     */
     async function fetchAndRenderQuota({ forceRefresh = false } = {}) {
         const reqId = ++quotaRequestId;
         const trigger = quotaTriggerEl || activeTriggerEl || findVisibleTrigger();
@@ -3243,23 +3444,8 @@ export function initModelSearch() {
             if (!quotaCache) renderQuotaLoading();
         }
 
-        if (forceRefresh && typeof freshProvider?.refreshModels === 'function') {
-            try {
-                freshProvider.refreshModels();
-            } catch (_err) {
-                // Ignore refreshModels error
-            }
-        }
-
-        let rawResponse = null;
         const cloudCodeService = getCloudCodeServiceCached();
-        if (cloudCodeService && typeof cloudCodeService.retrieveUserQuotaSummary === 'function') {
-            try {
-                rawResponse = await cloudCodeService.retrieveUserQuotaSummary(Boolean(forceRefresh));
-            } catch (_err) {
-                rawResponse = null;
-            }
-        }
+        const { rawResponse } = await fetchQuotaSummaryWithFallback(cloudCodeService, { forceRefresh });
 
         // Ignore stale in-flight response if panel closed or superseded
         if (reqId !== quotaRequestId) return;
@@ -3274,10 +3460,13 @@ export function initModelSearch() {
             : fallbackOptions;
 
         const summary = normalizeQuotaSummary(rawResponse, latestFallbackOptions, Date.now());
-        if (summary.groups.length > 0) {
-            quotaCache = { summary, fetchedAt: Date.now() };
+        const resolution = resolveQuotaSummaryUpdate(summary, quotaCache);
+        if (resolution.shouldUpdateCache) {
+            quotaCache = { summary: resolution.summaryToRender, fetchedAt: Date.now() };
+        }
+        if (resolution.summaryToRender) {
             if (isQuotaOpen) {
-                renderQuotaSummary(summary);
+                renderQuotaSummary(resolution.summaryToRender);
                 positionQuotaOverlay(trigger);
             }
         } else if (isQuotaOpen) {
@@ -3363,13 +3552,17 @@ export function initModelSearch() {
         const freshProvider = (activeTriggerEl && extractModelSelectorProvider(activeTriggerEl)) || activeProvider;
         const result = selectCatalogEntry(freshProvider, entry, activeCatalog);
         if (result.ok) {
+            prefsMutationSeq++;
             prefs = savePrefs(recordRecentPref(prefs, entry.key));
+            saveRemotePrefs(prefs).catch(() => {});
             closePanel({ restoreFocus: false });
         }
     }
 
     function handleTogglePin(entryKey) {
+        prefsMutationSeq++;
         prefs = savePrefs(togglePinPref(prefs, entryKey));
+        saveRemotePrefs(prefs).catch(() => {});
         renderBody({ preserveScroll: true });
     }
 
@@ -3877,7 +4070,10 @@ export function initModelSearch() {
         activeTriggerEl = triggerEl;
         activeProvider = provider;
         activeCatalog = normalizeCatalog(provider);
-        prefs = loadPrefs();
+        if (!prefsHydratedFromDisk) {
+            prefs = loadPrefs();
+            hydratePrefsFromDisk();
+        }
         searchQuery = '';
         isComposing = false;
         isAllExpanded = false; // Always start collapsed on open
@@ -4179,5 +4375,6 @@ export function initModelSearch() {
         });
     };
 
+    hydratePrefsFromDisk();
     console.log('⚡ [Antigravity Mod] 模型选择器极速搜索与原生风格配额窗口已就绪 (Cmd+Shift+M)');
 }
