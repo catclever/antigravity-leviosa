@@ -16,6 +16,7 @@ import { initFileEditor } from './file_editor.js';
 import { initProjectPermissions } from './project_permissions.js';
 import { initKittyCompanion } from './kitty_companion.js';
 import { initModelSearch } from './model_search.js';
+import { initSidebarProjectFilter } from './sidebar_project_filter.js';
 
 console.log('🚀 [Antigravity Mod] 正在加载模块化组件...');
 
@@ -59,6 +60,9 @@ if (window === window.top) {
 
         // 新增模型选择器极速搜索与思考深度一键直达浮层 (Cmd+Shift+M)
         initModelSearch();
+
+        // 新增侧边栏 Conversations 项目筛选器与无空隙筛选列表
+        initSidebarProjectFilter();
 
         if (window.__taichi_boot_perf) window.__taichi_boot_perf.modulesInitDone = performance.now();
 

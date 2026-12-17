@@ -150,6 +150,33 @@ function normalizePinnedSnapshot(rawPinned, fallbackUpdatedAt = null) {
     };
 }
 
+function normalizeHiddenProjects(rawHiddenProjects) {
+    if (!Array.isArray(rawHiddenProjects)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawHiddenProjects) {
+        if (typeof item !== 'string') continue;
+        const trimmed = item.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        out.push(trimmed);
+    }
+    return out;
+}
+
+function createEmptyCollections() {
+    return {
+        version: 1,
+        updatedAt: null,
+        favorites: [],
+        pinnedSnapshot: {
+            updatedAt: null,
+            ids: []
+        },
+        hiddenProjects: []
+    };
+}
+
 function normalizeCollections(raw, fallbackIso = null) {
     const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     const updatedAt = normalizeIsoOrNull(obj.updatedAt) || fallbackIso || null;
@@ -157,8 +184,33 @@ function normalizeCollections(raw, fallbackIso = null) {
         version: 1,
         updatedAt,
         favorites: normalizeFavorites(obj.favorites, updatedAt || new Date().toISOString()),
-        pinnedSnapshot: normalizePinnedSnapshot(obj.pinnedSnapshot, updatedAt)
+        pinnedSnapshot: normalizePinnedSnapshot(obj.pinnedSnapshot, updatedAt),
+        hiddenProjects: normalizeHiddenProjects(obj.hiddenProjects)
     };
+}
+
+function formatCollectionsPayload(collections) {
+    return {
+        favorites: collections.favorites,
+        pinnedSnapshot: collections.pinnedSnapshot,
+        hiddenProjects: collections.hiddenProjects
+    };
+}
+
+function parseExplicitBoolean(val) {
+    if (val === undefined || val === null) return null;
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'number') {
+        if (val === 1) return true;
+        if (val === 0) return false;
+        return null;
+    }
+    if (typeof val === 'string') {
+        const norm = safeDecodeParam(val).trim().toLowerCase();
+        if (norm === '1' || norm === 'true') return true;
+        if (norm === '0' || norm === 'false') return false;
+    }
+    return null;
 }
 
 function readCollectionsWithMeta(filePath = resolveCollectionsPath()) {
@@ -166,7 +218,7 @@ function readCollectionsWithMeta(filePath = resolveCollectionsPath()) {
         if (!fs.existsSync(filePath)) {
             return {
                 exists: false,
-                collections: normalizeCollections({}, null)
+                collections: createEmptyCollections()
             };
         }
         const raw = fs.readFileSync(filePath, 'utf-8');
@@ -174,7 +226,7 @@ function readCollectionsWithMeta(filePath = resolveCollectionsPath()) {
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
             return {
                 exists: false,
-                collections: normalizeCollections({}, null)
+                collections: createEmptyCollections()
             };
         }
         return {
@@ -184,7 +236,7 @@ function readCollectionsWithMeta(filePath = resolveCollectionsPath()) {
     } catch (_err) {
         return {
             exists: false,
-            collections: normalizeCollections({}, null)
+            collections: createEmptyCollections()
         };
     }
 }
@@ -210,7 +262,8 @@ function writeCollectionsAtomic(filePathOrData, maybeData) {
         version: 1,
         updatedAt: normalized.updatedAt || nowIso,
         favorites: normalized.favorites,
-        pinnedSnapshot: normalized.pinnedSnapshot
+        pinnedSnapshot: normalized.pinnedSnapshot,
+        hiddenProjects: normalized.hiddenProjects
     };
 
     const parentDir = path.dirname(filePath);
@@ -304,7 +357,8 @@ function removeFromFavorites(uuidOrUuids, options = {}) {
         version: 1,
         updatedAt: nowIso,
         favorites: nextFavorites,
-        pinnedSnapshot: nextPinnedSnapshot
+        pinnedSnapshot: nextPinnedSnapshot,
+        hiddenProjects: collections.hiddenProjects
     });
 
     return {
@@ -622,10 +676,8 @@ async function handleConversationCollections(query = {}) {
             return {
                 success: true,
                 exists,
-                collections: {
-                    favorites: collections.favorites,
-                    pinnedSnapshot: collections.pinnedSnapshot
-                },
+                collections: formatCollectionsPayload(collections),
+                hiddenProjects: collections.hiddenProjects,
                 updatedAt: collections.updatedAt
             };
         }
@@ -646,20 +698,21 @@ async function handleConversationCollections(query = {}) {
             const nextPinned = decoded.pinnedSnapshot !== undefined
                 ? normalizePinnedSnapshot(decoded.pinnedSnapshot, nowIso)
                 : existing.collections.pinnedSnapshot;
+            const nextHiddenProjects = Array.isArray(decoded.hiddenProjects)
+                ? normalizeHiddenProjects(decoded.hiddenProjects)
+                : existing.collections.hiddenProjects;
 
             const written = writeCollectionsAtomic(filePath, {
                 version: 1,
                 updatedAt: nowIso,
                 favorites: nextFavorites,
-                pinnedSnapshot: nextPinned
+                pinnedSnapshot: nextPinned,
+                hiddenProjects: nextHiddenProjects
             });
 
             return {
                 success: true,
-                collections: {
-                    favorites: written.favorites,
-                    pinnedSnapshot: written.pinnedSnapshot
-                },
+                collections: formatCollectionsPayload(written),
                 updatedAt: written.updatedAt
             };
         }
@@ -723,16 +776,14 @@ async function handleConversationCollections(query = {}) {
                 version: 1,
                 updatedAt: nowIso,
                 favorites: nextFavorites,
-                pinnedSnapshot: existing.pinnedSnapshot
+                pinnedSnapshot: existing.pinnedSnapshot,
+                hiddenProjects: existing.hiddenProjects
             });
 
             return {
                 success: true,
                 added,
-                collections: {
-                    favorites: written.favorites,
-                    pinnedSnapshot: written.pinnedSnapshot
-                },
+                collections: formatCollectionsPayload(written),
                 updatedAt: written.updatedAt
             };
         }
@@ -779,10 +830,7 @@ async function handleConversationCollections(query = {}) {
                 success: true,
                 removed: res.removed,
                 removedIds: res.removedIds,
-                collections: {
-                    favorites: res.collections.favorites,
-                    pinnedSnapshot: res.collections.pinnedSnapshot
-                },
+                collections: formatCollectionsPayload(res.collections),
                 updatedAt: res.collections.updatedAt
             };
         }
@@ -824,16 +872,71 @@ async function handleConversationCollections(query = {}) {
                 pinnedSnapshot: {
                     updatedAt: nowIso,
                     ids: normalizedIds
-                }
+                },
+                hiddenProjects: existing.hiddenProjects
             });
 
             return {
                 success: true,
                 pinnedCount: written.pinnedSnapshot.ids.length,
-                collections: {
-                    favorites: written.favorites,
-                    pinnedSnapshot: written.pinnedSnapshot
-                },
+                collections: formatCollectionsPayload(written),
+                updatedAt: written.updatedAt
+            };
+        }
+
+        if (action === 'toggle_hidden_project') {
+            const decoded = query && query.payload_b64 ? decodePayloadB64(query.payload_b64) : null;
+            if (query && query.payload_b64 && (!decoded || typeof decoded !== 'object' || Array.isArray(decoded))) {
+                return {
+                    success: false,
+                    error: 'Invalid payload_b64'
+                };
+            }
+
+            const payload = decoded || {};
+            const queryProject = (query && typeof query.project === 'string') ? safeDecodeParam(query.project).trim() : '';
+            const payloadProject = (typeof payload.project === 'string') ? payload.project.trim() : '';
+            const project = queryProject || payloadProject;
+            if (!project) {
+                return {
+                    success: false,
+                    error: 'Missing or empty project'
+                };
+            }
+
+            const queryHidden = query && query.hidden !== undefined ? parseExplicitBoolean(query.hidden) : null;
+            const payloadHidden = parseExplicitBoolean(payload.hidden);
+            const explicitHidden = queryHidden !== null ? queryHidden : payloadHidden;
+
+            const nowIso = new Date().toISOString();
+            const existing = readCollectionsWithMeta(filePath).collections;
+            const currentHiddenProjects = Array.isArray(existing.hiddenProjects) ? existing.hiddenProjects : [];
+            const currentlyHidden = currentHiddenProjects.includes(project);
+            const targetHidden = explicitHidden !== null ? explicitHidden : !currentlyHidden;
+
+            let nextHiddenProjects;
+            if (targetHidden) {
+                nextHiddenProjects = currentlyHidden
+                    ? currentHiddenProjects.slice()
+                    : [...currentHiddenProjects, project];
+            } else {
+                nextHiddenProjects = currentHiddenProjects.filter(p => p !== project);
+            }
+
+            const written = writeCollectionsAtomic(filePath, {
+                version: 1,
+                updatedAt: nowIso,
+                favorites: existing.favorites,
+                pinnedSnapshot: existing.pinnedSnapshot,
+                hiddenProjects: nextHiddenProjects
+            });
+
+            return {
+                success: true,
+                project,
+                hidden: targetHidden,
+                hiddenProjects: written.hiddenProjects,
+                collections: formatCollectionsPayload(written),
                 updatedAt: written.updatedAt
             };
         }
@@ -862,4 +965,6 @@ module.exports.writeCollectionsAtomic = writeCollectionsAtomic;
 module.exports.removeFromFavorites = removeFromFavorites;
 module.exports.decodePayloadB64 = decodePayloadB64;
 module.exports.normalizeCollections = normalizeCollections;
+module.exports.createEmptyCollections = createEmptyCollections;
+module.exports.normalizeHiddenProjects = normalizeHiddenProjects;
 module.exports.STRICT_UUID_RE = STRICT_UUID_RE;

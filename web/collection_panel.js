@@ -386,11 +386,13 @@ export function updateCollectionButtonBadge() {
     const count = favoritesSet.size;
 
     if (badge) {
-        badge.textContent = String(count);
+        badge.textContent = count > 99 ? '99+' : String(count);
         badge.style.display = count > 0 ? 'inline-flex' : 'none';
     }
     if (btn) {
-        btn.setAttribute('aria-label', count > 0 ? `对话收藏夹 (${count})` : '对话收藏夹');
+        const label = count > 0 ? `对话收藏夹 (${count})` : '对话收藏夹';
+        btn.setAttribute('aria-label', label);
+        btn.setAttribute('title', label);
         btn.classList.toggle('text-amber-400', isPanelOpen);
     }
 }
@@ -982,6 +984,22 @@ function ensureStyles() {
             z-index: 99997;
             display: none;
             flex-direction: column;
+            background: transparent !important;
+            border-top: 1px solid rgba(255, 255, 255, 0.08);
+            border-right: 1px solid rgba(255, 255, 255, 0.10);
+            border-radius: 0 8px 0 0;
+            box-shadow: inset 1px 0 0 0 rgba(255, 255, 255, 0.05), 8px 0 28px rgba(0, 0, 0, 0.35);
+            color: #e5e7eb;
+            overflow: hidden;
+            font-family: inherit;
+        }
+
+        #${PANEL_ID} .lcp-bg-layer {
+            position: absolute;
+            top: -40px;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
             background-image:
                 linear-gradient(
                     color-mix(in srgb, var(--my-custom-theme-color, #1e1e1e) 75%, transparent),
@@ -992,20 +1010,13 @@ function ensureStyles() {
             background-size: cover !important;
             background-position: center !important;
             background-repeat: no-repeat !important;
-            background-attachment: fixed !important;
-            background-color: transparent !important;
-            backdrop-filter: blur(2px) !important;
-            -webkit-backdrop-filter: blur(2px) !important;
-            border-top: 1px solid rgba(255, 255, 255, 0.08);
-            border-right: 1px solid rgba(255, 255, 255, 0.10);
-            border-radius: 0 8px 0 0;
-            box-shadow: inset 1px 0 0 0 rgba(255, 255, 255, 0.05), 8px 0 28px rgba(0, 0, 0, 0.35);
-            color: #e5e7eb;
-            overflow: hidden;
-            font-family: inherit;
+            pointer-events: none;
+            z-index: 0;
         }
 
         #${PANEL_ID} .lcp-header {
+            position: relative;
+            z-index: 1;
             display: flex;
             flex-direction: column;
             gap: 7px;
@@ -1151,6 +1162,8 @@ function ensureStyles() {
         }
 
         #${PANEL_ID} .lcp-list {
+            position: relative;
+            z-index: 1;
             flex: 1 1 auto;
             overflow-y: auto;
             padding: 6px;
@@ -1339,6 +1352,7 @@ function ensurePanelElement() {
     el.setAttribute('role', 'dialog');
     el.setAttribute('aria-label', '对话收藏夹');
     el.innerHTML = `
+        <div id="leviosa-collection-bg" class="lcp-bg-layer"></div>
         <div class="lcp-header">
             <div class="lcp-title-row">
                 <div class="lcp-title">
@@ -1458,6 +1472,14 @@ function positionPanel() {
     panelEl.style.width = `${width}px`;
     panelEl.style.height = `${height}px`;
     panelEl.style.maxHeight = `${height}px`;
+
+    const bgLayer = panelEl.querySelector('#leviosa-collection-bg');
+    if (bgLayer) {
+        bgLayer.style.top = `${-top - (panelEl.clientTop || 0)}px`;
+        bgLayer.style.left = `${-left - (panelEl.clientLeft || 0)}px`;
+        bgLayer.style.width = '100vw';
+        bgLayer.style.height = '100vh';
+    }
 }
 
 function getDisplayItems() {

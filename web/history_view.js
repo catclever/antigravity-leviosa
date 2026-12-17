@@ -169,12 +169,12 @@ export function injectSidebarButton() {
         collectionBtn.setAttribute('data-testid', 'leviosa-collection-button');
         collectionBtn.setAttribute('title', '对话收藏夹');
         collectionBtn.setAttribute('aria-label', '对话收藏夹');
-        collectionBtn.className = 'inline-flex items-center justify-center shrink-0 h-8 px-2 gap-1 rounded-lg bg-transparent text-secondary-foreground hover:bg-sidebar-muted hover:text-foreground transition-colors select-none outline-none cursor-pointer relative';
+        collectionBtn.className = 'inline-flex items-center justify-center shrink-0 h-8 w-8 rounded-lg bg-transparent text-secondary-foreground hover:bg-sidebar-muted hover:text-foreground transition-colors select-none outline-none cursor-pointer relative';
         collectionBtn.innerHTML = `
             <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
             </svg>
-            <span id="leviosa-collection-badge" class="text-[10px] leading-none font-semibold px-1 py-0.5 rounded-full" style="display:none;background:rgba(245,158,11,0.18);color:rgb(251,191,36);border:1px solid rgba(245,158,11,0.35);">0</span>
+            <span id="leviosa-collection-badge" style="display:none;position:absolute;top:2px;right:1px;font-size:8.5px;line-height:1;min-width:13px;height:13px;padding:0 3px;border-radius:9999px;align-items:center;justify-content:center;background:rgba(245,158,11,0.92);color:#111827;font-weight:700;pointer-events:none;box-shadow:0 0 0 1.5px rgba(17,17,20,0.85);letter-spacing:-0.02em;">0</span>
         `;
         collectionBtn.addEventListener('click', (e) => {
             e.preventDefault();
@@ -192,8 +192,9 @@ export function injectSidebarButton() {
         if (idsSet) {
             const badge = collectionBtn.querySelector('#leviosa-collection-badge');
             if (badge) {
-                badge.textContent = String(idsSet.size);
-                badge.style.display = idsSet.size > 0 ? 'inline-flex' : 'none';
+                const count = idsSet.size;
+                badge.textContent = count > 99 ? '99+' : String(count);
+                badge.style.display = count > 0 ? 'inline-flex' : 'none';
             }
         }
     } catch (_err) {}
