@@ -6,6 +6,7 @@
  */
 
 import { fetchThemeColor } from './api.js';
+import { syncConversationArchivedAnnotations } from './archive_hook.js';
 
 const API_BASE = 'http://127.0.0.1:9216/api/script/apps/com.google.antigravity/worker/conversation_history_api';
 
@@ -561,6 +562,13 @@ function ensureHistoryContainer() {
                     try {
                         localStorage.setItem('leviosa_last_auto_lifecycle_ts', String(Date.now()));
                     } catch (e) {}
+                    const uuidsToSync = [
+                        ...(Array.isArray(execData.stage1Executed) ? execData.stage1Executed : []).map(x => x && x.uuid),
+                        ...(Array.isArray(execData.annotationBackfillUuids) ? execData.annotationBackfillUuids : [])
+                    ].filter(Boolean);
+                    if (uuidsToSync.length > 0) {
+                        await syncConversationArchivedAnnotations(uuidsToSync, true);
+                    }
                     autoArchiveLabel.textContent = 'Archived!';
                     setTimeout(() => {
                         autoArchiveLabel.textContent = 'Auto Archive';
@@ -1131,6 +1139,9 @@ function renderHistoryList(data) {
                         window.dispatchEvent(new CustomEvent('leviosa:collection-changed', {
                             detail: { removedUuid: uuid, reason: action, source: 'history_view' }
                         }));
+                    }
+                    if (action === 'archive' || action === 'unarchive') {
+                        await syncConversationArchivedAnnotations([uuid], action === 'archive');
                     }
                     if (action === 'restore_deep' && navigateAfterRestore) {
                         toggleHistoryView(false);

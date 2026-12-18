@@ -1731,6 +1731,145 @@ function handleOffload(targetUuidOrAll, options = {}) {
     }
 }
 
+/*
+ * [Bug Fix Document - Task 128]
+ * 1. Problem: Updating only SQLite `conversations_fts.archived` in Stage 1 `handleLifecycle` and
+ *    `worker/conversation_history_api.js` left Antigravity's authoritative `annotations/<uuid>.pbtxt`
+ *    and `language_server` unaware of the archival state. During FTS sync, `language_server`
+ *    overwrote `chunk_index = -1` and `max(chunk_index)` back to `0`, reverting single-chunk
+ *    conversations to unarchived.
+ * 2. Method:
+ *    - Added `hasArchivedTrueInPbtxt(uuid)` and `upsertPbtxtArchived(uuid, archivedBool, title)`
+ *      to persist `archived:true|false` and `archival_status_timestamp:{seconds nanos}` into
+ *      `${WORKSPACE_ROOT}/annotations/<uuid>.pbtxt` while preserving all existing prototext fields.
+ *    - Added best-effort `syncArchivedViaLanguageServerEnv(uuid, archivedBool)` for CLI/headless runs
+ *      when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set.
+ *    - Integrated Stage 1 `.pbtxt` + LS env sync and non-Stage-2 `fts=1 && pbtxt!=true` drift
+ *      backfill (`annotationBackfillUuids`) into `handleLifecycle`.
+ * 3. Caveat:
+ *    - `dryRun: true` MUST ONLY populate `annotationBackfillUuids` without writing `.pbtxt`, SQLite,
+ *      or calling `language_server`.
+ *    - `upsertPbtxtArchived` skips quoted string literals when matching `archived:` /
+ *      `archival_status_timestamp:` so titles containing those substrings are never corrupted.
+ */
+function escapePbtxtString(str) {
+    return String(str)
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n')
+        .replace(/\t/g, '\\t');
+}
+
+function hasArchivedTrueInPbtxt(uuid) {
+    if (!isValidUuid(uuid)) return false;
+    const pbtxtPath = path.join(WORKSPACE_ROOT, 'annotations', `${uuid}.pbtxt`);
+    try {
+        if (!fs.existsSync(pbtxtPath)) return false;
+        const content = fs.readFileSync(pbtxtPath, 'utf8');
+        return /\barchived\s*:\s*true\b/.test(content);
+    } catch (_err) {
+        return false;
+    }
+}
+
+function upsertPbtxtArchived(uuid, archivedBool, title = '') {
+    if (!isValidUuid(uuid)) return false;
+    const annotationsDir = path.join(WORKSPACE_ROOT, 'annotations');
+    const pbtxtPath = path.join(annotationsDir, `${uuid}.pbtxt`);
+    fs.mkdirSync(annotationsDir, { recursive: true });
+
+    const nowMs = Date.now();
+    const seconds = Math.floor(nowMs / 1000);
+    const nanos = (nowMs % 1000) * 1000000;
+    const archivedField = `archived:${Boolean(archivedBool) ? 'true' : 'false'}`;
+    const tsField = `archival_status_timestamp:{seconds:${seconds} nanos:${nanos}}`;
+
+    if (!fs.existsSync(pbtxtPath)) {
+        const lines = [];
+        const cleanTitle = typeof title === 'string' ? title.trim() : '';
+        if (cleanTitle) {
+            lines.push(`title:"${escapePbtxtString(cleanTitle)}"`);
+        }
+        lines.push(archivedField);
+        lines.push(tsField);
+        fs.writeFileSync(pbtxtPath, `${lines.join('\n')}\n`, 'utf8');
+        return true;
+    }
+
+    const existing = fs.readFileSync(pbtxtPath, 'utf8');
+    let replacedArchived = false;
+    let replacedTs = false;
+    let updated = existing.replace(
+        /"(?:\\.|[^"\\])*"|(\barchived\s*:\s*(?:true|false)\b)|(\barchival_status_timestamp\s*:\s*\{[^}]*\})/g,
+        (match, archivedMatch, tsMatch) => {
+            if (archivedMatch) {
+                replacedArchived = true;
+                return archivedField;
+            }
+            if (tsMatch) {
+                replacedTs = true;
+                return tsField;
+            }
+            return match;
+        }
+    );
+
+    const missing = [];
+    if (!replacedArchived) missing.push(archivedField);
+    if (!replacedTs) missing.push(tsField);
+
+    if (missing.length > 0) {
+        if (updated.trim().length === 0) {
+            updated = `${missing.join('\n')}\n`;
+        } else if (updated.includes('\n')) {
+            const prefix = updated.endsWith('\n') ? updated : `${updated}\n`;
+            updated = `${prefix}${missing.join('\n')}\n`;
+        } else {
+            const trimmedEnd = updated.replace(/[ \t]+$/, '');
+            updated = `${trimmedEnd} ${missing.join(' ')}`;
+        }
+    }
+
+    fs.writeFileSync(pbtxtPath, updated, 'utf8');
+    return true;
+}
+
+async function syncArchivedViaLanguageServerEnv(uuid, archivedBool) {
+    if (!isValidUuid(uuid)) return false;
+    const lsAddress = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+    const csrfToken = (process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+    if (!lsAddress || !csrfToken) return false;
+
+    const baseUrl = /^https?:\/\//i.test(lsAddress)
+        ? lsAddress.replace(/\/+$/, '')
+        : `http://${lsAddress.replace(/\/+$/, '')}`;
+    const url = `${baseUrl}/product.v1.ConversationService/UpdateConversation`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+
+    try {
+        const res = await fetch(url, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Connect-Protocol-Version': '1',
+                'x-antigravity-csrf-token': csrfToken
+            },
+            body: JSON.stringify({
+                conversationId: uuid,
+                annotations: { archived: Boolean(archivedBool) }
+            }),
+            signal: controller.signal
+        });
+        return Boolean(res && res.ok);
+    } catch (_err) {
+        return false;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 function upsertConversationsFtsArchived(dbPath, uuid, archivedStr, nowUtc, title, project) {
     const ftsCols = getTableColumns(dbPath, 'conversations_fts');
     if (ftsCols.length === 0) return;
@@ -2159,6 +2298,7 @@ async function handleLifecycle(options = {}) {
                 success: true,
                 skipped: true,
                 reason: 'debounced_24h',
+                annotationBackfillUuids: [],
                 lastAutoLifecycleAt: meta.lastAutoLifecycleAt
             };
             if (jsonOutput) {
@@ -2175,6 +2315,7 @@ async function handleLifecycle(options = {}) {
     const stage2Candidates = [];
     const stage1Executed = [];
     const stage2Executed = [];
+    const annotationBackfillUuids = [];
     const lockedSkipped = [];
     const errors = [];
 
@@ -2188,6 +2329,7 @@ async function handleLifecycle(options = {}) {
             stage2Candidates,
             stage1Executed,
             stage2Executed,
+            annotationBackfillUuids,
             lockedSkipped,
             errors,
             fallbackOffloadSpawned: false,
@@ -2236,6 +2378,7 @@ async function handleLifecycle(options = {}) {
 
     const stage1Rows = [];
     const stage2Rows = [];
+    const annotationBackfillRows = [];
 
     for (const row of rows) {
         const uuid = String(row.conversation_id || '').trim();
@@ -2304,6 +2447,8 @@ async function handleLifecycle(options = {}) {
                     anchorIso: new Date(anchorMs).toISOString(),
                     archivedIdleDays: Math.floor((nowMs - anchorMs) / 86400000)
                 });
+            } else if (!hasArchivedTrueInPbtxt(uuid)) {
+                annotationBackfillRows.push({ uuid, title });
             }
         }
     }
@@ -2315,6 +2460,8 @@ async function handleLifecycle(options = {}) {
                 const nowIso = new Date().toISOString();
                 const ftsModTime = cand.lastModifiedTime || formatNowSqliteUtc();
                 upsertConversationsFtsArchived(dbPath, cand.uuid, '1', ftsModTime, cand.title, cand.project);
+                upsertPbtxtArchived(cand.uuid, true, cand.title);
+                await syncArchivedViaLanguageServerEnv(cand.uuid, true);
 
                 const shallowTarPath = await handleShallowClean(cand.uuid, cand.title, cand.project, {
                     bestEffort: true,
@@ -2371,6 +2518,23 @@ async function handleLifecycle(options = {}) {
                     stage: 'stage2',
                     uuid: cand.uuid,
                     title: cand.title,
+                    error: err.message
+                });
+            }
+        }
+    }
+
+    for (const item of annotationBackfillRows) {
+        annotationBackfillUuids.push(item.uuid);
+        if (!dryRun) {
+            try {
+                upsertPbtxtArchived(item.uuid, true, item.title);
+                await syncArchivedViaLanguageServerEnv(item.uuid, true);
+            } catch (err) {
+                errors.push({
+                    stage: 'annotation_backfill',
+                    uuid: item.uuid,
+                    title: item.title,
                     error: err.message
                 });
             }
@@ -2439,6 +2603,7 @@ async function handleLifecycle(options = {}) {
         stage2Candidates,
         stage1Executed,
         stage2Executed,
+        annotationBackfillUuids,
         lockedSkipped,
         errors,
         fallbackOffloadSpawned,
@@ -2686,5 +2851,8 @@ module.exports = {
     collectActiveKanbanLockedSessions,
     collectCollectionLockedSessions,
     collectProtectedSessions,
-    handleLifecycle
+    handleLifecycle,
+    hasArchivedTrueInPbtxt,
+    upsertPbtxtArchived,
+    syncArchivedViaLanguageServerEnv
 };

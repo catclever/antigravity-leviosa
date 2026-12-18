@@ -1041,6 +1041,27 @@ module.exports = async function(query = {}) {
                 execFileSync('sqlite3', [dbPath, insertSql], { stdio: ['ignore', 'pipe', 'ignore'] });
             }
 
+            /*
+             * [Bug Fix Document - Task 128]
+             * 1. Problem: Updating only `conversations_fts.archived` in SQLite without updating
+             *    `annotations/<uuid>.pbtxt` allowed `language_server` FTS sync to revert
+             *    single-chunk conversations back to `archived = 0`.
+             * 2. Method: Best-effort sync of `annotations/<uuid>.pbtxt` via `agy_archive.js`
+             *    `upsertPbtxtArchived` immediately after updating `conversations_fts`.
+             * 3. Caveat: Wrapped in try/catch and guarded by `fs.existsSync(archiveScriptPath)` so
+             *    direct worker calls never fail if `agy_archive.js` is absent or `.pbtxt` is locked.
+             */
+            try {
+                if (fs.existsSync(archiveScriptPath)) {
+                    const archiveMod = require(archiveScriptPath);
+                    if (archiveMod && typeof archiveMod.upsertPbtxtArchived === 'function') {
+                        archiveMod.upsertPbtxtArchived(uuid, action === 'archive', query.title || '');
+                    }
+                }
+            } catch (pbtxtErr) {
+                console.warn('[Archive] pbtxt sync warning:', pbtxtErr.message);
+            }
+
             // 若执行归档，顺便触发 brain 的浅层压缩清理与 archive_index.json 同步，并自动从收藏夹移除
             if (action === 'archive') {
                 const title = query.title || '';

@@ -6,6 +6,88 @@ const HOOK_CONFIG = {
     enableAutoLifecycle: true    // 开启/关闭启动后静默 30 天自动归档生命周期巡检（24h 防抖）
 };
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+let cachedAgentService = null;
+
+function discoverAgentService() {
+    if (cachedAgentService && typeof cachedAgentService.updateConversationAnnotations === 'function') {
+        return cachedAgentService;
+    }
+    const candidates = [];
+    const rootById = typeof document !== 'undefined' ? document.getElementById('root') : null;
+    const firstBodyChild = typeof document !== 'undefined' && document.body ? document.body.firstElementChild : null;
+    if (rootById) candidates.push(rootById);
+    if (firstBodyChild && firstBodyChild !== rootById) candidates.push(firstBodyChild);
+
+    for (const rootEl of candidates) {
+        const containerKey = Object.keys(rootEl).find(k => k.startsWith('__reactContainer$'));
+        if (!containerKey) continue;
+        const queue = [rootEl[containerKey]];
+        let visited = 0;
+        while (queue.length > 0 && visited < 200) {
+            const curr = queue.shift();
+            visited++;
+            if (!curr) continue;
+            const mp = curr.memoizedProps;
+            if (mp && typeof mp === 'object') {
+                const svc = mp.agentService || mp.services?.core?.agentService || mp.value?.agentService;
+                if (svc && typeof svc.updateConversationAnnotations === 'function') {
+                    cachedAgentService = svc;
+                    return svc;
+                }
+            }
+            if (curr.child) queue.push(curr.child);
+            if (curr.sibling) queue.push(curr.sibling);
+        }
+    }
+    return null;
+}
+
+/*
+ * [Bug Fix Document - Task 128]
+ * 1. Problem: Archiving via custom History View or background `auto_lifecycle` only updated
+ *    SQLite `conversations_fts`, without updating Antigravity's native `agentService`
+ *    annotations (`annotations/<uuid>.pbtxt` + in-memory store).
+ * 2. Method: Discovers and caches `agentService` via bounded BFS (<=200 nodes) over React's
+ *    `__reactContainer$` fiber tree and sends `updateConversationAnnotations(batch, { archived }, true)`
+ *    in chunks of 25 deduplicated UUIDs.
+ * 3. Caveat: Strictly best-effort (never throws) so headless/unmounted environments remain safe.
+ */
+export async function syncConversationArchivedAnnotations(uuids, archived) {
+    try {
+        if (!Array.isArray(uuids) || uuids.length === 0) return;
+        const seen = new Set();
+        const uniqueUuids = [];
+        for (const raw of uuids) {
+            if (typeof raw !== 'string') continue;
+            const trimmed = raw.trim();
+            if (!UUID_RE.test(trimmed)) continue;
+            const lower = trimmed.toLowerCase();
+            if (!seen.has(lower)) {
+                seen.add(lower);
+                uniqueUuids.push(trimmed);
+            }
+        }
+        if (uniqueUuids.length === 0) return;
+
+        const agentService = discoverAgentService();
+        if (!agentService) return;
+
+        const BATCH_SIZE = 25;
+        const archivedBool = Boolean(archived);
+        for (let i = 0; i < uniqueUuids.length; i += BATCH_SIZE) {
+            const batch = uniqueUuids.slice(i, i + BATCH_SIZE);
+            try {
+                await agentService.updateConversationAnnotations(batch, { archived: archivedBool }, true);
+            } catch (batchErr) {
+                console.warn('[Antigravity Mod] syncConversationArchivedAnnotations batch warning:', batchErr);
+            }
+        }
+    } catch (_err) {
+        // Best-effort, never throw
+    }
+}
+
 export function initArchiveHook() {
     console.log('[Antigravity Mod] 初始化 Archive Hook 监听器, Config:', HOOK_CONFIG);
 
@@ -134,7 +216,7 @@ export function initArchiveHook() {
     function notifyCollectionRemoved(uuid) {
         if (!uuid || typeof uuid !== 'string') return;
         const cleanUuid = uuid.trim().toLowerCase();
-        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanUuid)) return;
+        if (!UUID_RE.test(cleanUuid)) return;
         try {
             window.dispatchEvent(new CustomEvent('leviosa:collection-changed', {
                 detail: { removedUuid: cleanUuid, source: 'archive_hook' }
@@ -406,11 +488,19 @@ export function initArchiveHook() {
                 const data = await res.json();
                 if (data && data.success) {
                     localStorage.setItem(STORAGE_KEY, String(Date.now()));
+                    const uuidsToSync = [
+                        ...(Array.isArray(data.stage1Executed) ? data.stage1Executed : []).map(x => x && x.uuid),
+                        ...(Array.isArray(data.annotationBackfillUuids) ? data.annotationBackfillUuids : [])
+                    ].filter(Boolean);
+                    if (uuidsToSync.length > 0) {
+                        await syncConversationArchivedAnnotations(uuidsToSync, true);
+                    }
                     console.log('[Antigravity Mod] Auto-archive lifecycle check:', {
                         skipped: Boolean(data.skipped),
                         reason: data.reason || null,
                         stage1Executed: Array.isArray(data.stage1Executed) ? data.stage1Executed.length : 0,
                         stage2Executed: Array.isArray(data.stage2Executed) ? data.stage2Executed.length : 0,
+                        annotationBackfillUuids: Array.isArray(data.annotationBackfillUuids) ? data.annotationBackfillUuids.length : 0,
                         lockedSkipped: Array.isArray(data.lockedSkipped) ? data.lockedSkipped.length : 0
                     });
                 }
