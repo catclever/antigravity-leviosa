@@ -520,6 +520,25 @@ export async function dispatchCommandToKitty({
 // ==========================================
 // 5. Shared Selection Floating Bar Layout Coordinator
 // ==========================================
+function setStyleImportantIfNeeded(el, prop, value) {
+    if (!el || !el.style) return;
+    if (
+        typeof el.style.getPropertyValue === 'function' &&
+        el.style.getPropertyValue(prop) === value &&
+        (typeof el.style.getPropertyPriority !== 'function' || el.style.getPropertyPriority(prop) === 'important')
+    ) {
+        return;
+    }
+    el.style.setProperty(prop, value, 'important');
+}
+
+function clearStyleIfNeeded(el, prop) {
+    if (!el || !el.style) return;
+    if (el.style[prop]) {
+        el.style[prop] = '';
+    }
+}
+
 export function syncSelectionBarLayout(parentBar, quoteBtn) {
     if (!parentBar || !quoteBtn) return;
 
@@ -527,35 +546,35 @@ export function syncSelectionBarLayout(parentBar, quoteBtn) {
     const hasKitty = Boolean(parentBar.querySelector('#ag-selection-kitty-btn'));
 
     if (hasEditor || hasKitty) {
-        parentBar.style.setProperty('display', 'inline-flex', 'important');
-        parentBar.style.setProperty('flex-direction', 'row', 'important');
-        parentBar.style.setProperty('align-items', 'center', 'important');
-        parentBar.style.setProperty('width', 'auto', 'important');
-        parentBar.style.setProperty('max-width', 'none', 'important');
-        parentBar.style.setProperty('box-sizing', 'border-box', 'important');
-        parentBar.style.setProperty('padding', '2px 4px', 'important');
+        setStyleImportantIfNeeded(parentBar, 'display', 'inline-flex');
+        setStyleImportantIfNeeded(parentBar, 'flex-direction', 'row');
+        setStyleImportantIfNeeded(parentBar, 'align-items', 'center');
+        setStyleImportantIfNeeded(parentBar, 'width', 'auto');
+        setStyleImportantIfNeeded(parentBar, 'max-width', 'none');
+        setStyleImportantIfNeeded(parentBar, 'box-sizing', 'border-box');
+        setStyleImportantIfNeeded(parentBar, 'padding', '2px 4px');
 
-        quoteBtn.style.setProperty('flex', '0 0 auto', 'important');
-        quoteBtn.style.setProperty('padding', '3px 8px', 'important');
-        quoteBtn.style.setProperty('white-space', 'nowrap', 'important');
-        quoteBtn.style.setProperty('min-width', 'auto', 'important');
+        setStyleImportantIfNeeded(quoteBtn, 'flex', '0 0 auto');
+        setStyleImportantIfNeeded(quoteBtn, 'padding', '3px 8px');
+        setStyleImportantIfNeeded(quoteBtn, 'white-space', 'nowrap');
+        setStyleImportantIfNeeded(quoteBtn, 'min-width', 'auto');
 
         const offset = (hasEditor && hasKitty) ? 'translateX(-42px)' : 'translateX(-20px)';
-        parentBar.style.setProperty('transform', offset, 'important');
+        setStyleImportantIfNeeded(parentBar, 'transform', offset);
     } else {
-        parentBar.style.transform = '';
-        parentBar.style.display = '';
-        parentBar.style.flexDirection = '';
-        parentBar.style.alignItems = '';
-        parentBar.style.width = '';
-        parentBar.style.maxWidth = '';
-        parentBar.style.boxSizing = '';
-        parentBar.style.padding = '';
+        clearStyleIfNeeded(parentBar, 'transform');
+        clearStyleIfNeeded(parentBar, 'display');
+        clearStyleIfNeeded(parentBar, 'flexDirection');
+        clearStyleIfNeeded(parentBar, 'alignItems');
+        clearStyleIfNeeded(parentBar, 'width');
+        clearStyleIfNeeded(parentBar, 'maxWidth');
+        clearStyleIfNeeded(parentBar, 'boxSizing');
+        clearStyleIfNeeded(parentBar, 'padding');
 
-        quoteBtn.style.flex = '';
-        quoteBtn.style.padding = '';
-        quoteBtn.style.whiteSpace = '';
-        quoteBtn.style.minWidth = '';
+        clearStyleIfNeeded(quoteBtn, 'flex');
+        clearStyleIfNeeded(quoteBtn, 'padding');
+        clearStyleIfNeeded(quoteBtn, 'whiteSpace');
+        clearStyleIfNeeded(quoteBtn, 'minWidth');
     }
 }
 
@@ -634,7 +653,9 @@ export function checkAndInjectSelectionKittyButton() {
     }
 
     if (kittyBtn) {
-        kittyBtn.dataset.commandText = lastSelectedCommandText;
+        if (kittyBtn.dataset.commandText !== lastSelectedCommandText) {
+            kittyBtn.dataset.commandText = lastSelectedCommandText;
+        }
         syncSelectionBarLayout(parentBar, quoteBtn);
         return;
     }
@@ -801,14 +822,22 @@ export function scanAndInjectCodeblockButtons() {
             const codeSample = extractCodeFromPre(pre);
 
             if (!isEligibleShellCodeblock(langLabel, codeSample)) {
-                pre.dataset.agKittySig = sig;
-                pre.dataset.agKittyEligible = '0';
+                if (pre.dataset.agKittySig !== sig) {
+                    pre.dataset.agKittySig = sig;
+                }
+                if (pre.dataset.agKittyEligible !== '0') {
+                    pre.dataset.agKittyEligible = '0';
+                }
                 if (existingBtn) existingBtn.remove();
                 continue;
             }
 
-            pre.dataset.agKittySig = sig;
-            pre.dataset.agKittyEligible = '1';
+            if (pre.dataset.agKittySig !== sig) {
+                pre.dataset.agKittySig = sig;
+            }
+            if (pre.dataset.agKittyEligible !== '1') {
+                pre.dataset.agKittyEligible = '1';
+            }
 
             if (existingBtn) continue;
 
@@ -907,21 +936,56 @@ export async function initKittyCompanion() {
         });
     };
 
-    const isOwnInjectedNode = (node) => {
-        if (!node || node.nodeType !== 1) return false;
-        const id = node.id || '';
-        if (
-            id === 'ag-selection-kitty-btn' ||
-            id === 'ag-selection-kitty-divider' ||
-            id === 'ag-selection-editor-btn' ||
-            id === 'ag-selection-editor-divider' ||
-            id === 'ag-kitty-companion-toast' ||
-            id === 'ag-kitty-multidir-popover' ||
-            id === 'ag-file-editor-toast'
-        ) {
-            return true;
+    /**
+     * BUGFIX (Task #126 — Ignore Text Nodes & Self-Injected Subtrees in Kitty Observer):
+     * 1. Problem Fixed: `isOwnInjectedNode(n)` previously returned `false` for all `Text` nodes
+     *    (`nodeType === 3`), so stray `Text` mutations (such as badge count updates) evaluated as
+     *    `hasExternalNode = true` and triggered `scanAndInjectCodeblockButtons()` scanning every
+     *    `<pre>` block on every animation frame.
+     * 2. Resolution Method:
+     *    - Update `isOwnInjectedNode(node)` to resolve `Text` nodes (`nodeType === 3`) via their
+     *      `parentElement` (and walk ancestors for own/ignored extension widgets).
+     *    - In the persistent `MutationObserver` callback (never calling `disconnect()`), ignore
+     *      non-Element nodes (`nodeType !== 1`) in `addedNodes` since `<pre>` codeblocks and
+     *      selection quote buttons are always Element nodes.
+     * 3. Caveats: Real `<pre>` blocks and `selection-quote-button` elements inserted by React
+     *    always arrive as `nodeType === 1` external Elements and continue to trigger scans immediately.
+     */
+    const OWN_OR_IGNORED_IDS = new Set([
+        'ag-selection-kitty-btn',
+        'ag-selection-kitty-divider',
+        'ag-selection-editor-btn',
+        'ag-selection-editor-divider',
+        'ag-kitty-companion-toast',
+        'ag-kitty-multidir-popover',
+        'ag-file-editor-toast',
+        'leviosa-collection-badge',
+        'leviosa-collection-button',
+        'leviosa-perm-toast',
+    ]);
+
+    const isOwnOrIgnoredElement = (el) => {
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+            const id = typeof cur.id === 'string' ? cur.id : '';
+            if (OWN_OR_IGNORED_IDS.has(id)) {
+                return true;
+            }
+            if (cur.classList && cur.classList.contains('ag-codeblock-kitty-btn')) {
+                return true;
+            }
+            cur = cur.parentElement;
         }
-        return Boolean(node.classList && node.classList.contains('ag-codeblock-kitty-btn'));
+        return false;
+    };
+
+    const isOwnInjectedNode = (node) => {
+        if (!node) return false;
+        if (node.nodeType === 3) {
+            return isOwnOrIgnoredElement(node.parentElement);
+        }
+        if (node.nodeType !== 1) return false;
+        return isOwnOrIgnoredElement(node);
     };
 
     const observer = new MutationObserver((mutations) => {
@@ -931,16 +995,19 @@ export async function initKittyCompanion() {
         let shouldScanBlocks = false;
 
         for (const m of mutations) {
-            if (m.addedNodes.length > 0) {
-                const hasExternalNode = Array.from(m.addedNodes).some(n => !isOwnInjectedNode(n));
-                if (!hasExternalNode) continue;
+            if (!m || !m.addedNodes || m.addedNodes.length === 0) continue;
+            if (isOwnInjectedNode(m.target)) continue;
 
-                shouldScanBlocks = true;
-                if (document.querySelector('button[data-testid="selection-quote-button"]')) {
-                    shouldCheckSelection = true;
-                }
-                break;
+            const hasExternalElement = Array.from(m.addedNodes).some(
+                (n) => n && n.nodeType === 1 && !isOwnInjectedNode(n)
+            );
+            if (!hasExternalElement) continue;
+
+            shouldScanBlocks = true;
+            if (document.querySelector('button[data-testid="selection-quote-button"]')) {
+                shouldCheckSelection = true;
             }
+            break;
         }
 
         if (shouldCheckSelection) {

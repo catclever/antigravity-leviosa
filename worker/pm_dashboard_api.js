@@ -2,12 +2,112 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { execSync, exec } = require('child_process');
+const themeSync = require('./antigravity_theme_sync');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NON_ACTIVE_TASK_STATES = new Set([
     'backlog', 'todo', 'pending', 'open',
     'completed', 'done', 'closed', 'resolved'
 ]);
+const BACKLOG_TASK_STATES = new Set(['backlog', 'todo', 'pending', 'open']);
+const COMPLETED_TASK_STATES = new Set(['completed', 'done', 'closed', 'resolved']);
+
+function parseJSONWithComments(str) {
+    const cleaned = str.replace(/\/\*[\s\S]*?\*\/|([^\\:]|^)\/\/.*$/gm, '$1');
+    return JSON.parse(cleaned);
+}
+
+function readLocalProjectThemeColor(projectDir) {
+    if (!projectDir) return null;
+
+    const settingsPath = path.join(projectDir, '.vscode', 'settings.json');
+    if (fs.existsSync(settingsPath)) {
+        try {
+            const settings = parseJSONWithComments(fs.readFileSync(settingsPath, 'utf-8'));
+            const colors = settings['workbench.colorCustomizations'] || {};
+            const color = colors['titleBar.activeBackground'] || colors['editor.background'] || settings['peacock.color'] || null;
+            if (color) return color;
+        } catch (e) {}
+    }
+
+    const rulesPath = path.join(projectDir, 'IRON_RULES.md');
+    if (fs.existsSync(rulesPath)) {
+        try {
+            const content = fs.readFileSync(rulesPath, 'utf-8');
+            const match = content.match(/Theme-Color\*?\*?:\s*`?(#[0-9a-fA-F]{6})\b/i);
+            if (match && match[1]) return match[1];
+        } catch (e) {}
+    }
+
+    const kbPath = path.join(projectDir, 'kb', 'knowledge.md');
+    if (fs.existsSync(kbPath)) {
+        try {
+            const content = fs.readFileSync(kbPath, 'utf-8');
+            const match = content.match(/Primary Theme Color\*?\*?:\s*`?(#[0-9a-fA-F]{6})\b/i);
+            if (match && match[1]) return match[1];
+        } catch (e) {}
+    }
+
+    return null;
+}
+
+async function resolveProjectThemeColor(projectName, projectDir) {
+    const useCustomRoot = Boolean(process.env.AGY_PROJECTS_ROOT);
+    if (useCustomRoot) {
+        const localColor = readLocalProjectThemeColor(projectDir);
+        if (localColor) return localColor;
+    }
+
+    try {
+        const res = await themeSync({ project: projectName });
+        if (res && res.success && res.color) {
+            return res.color;
+        }
+    } catch (e) {}
+
+    return readLocalProjectThemeColor(projectDir);
+}
+
+function hasValidProjectMetadata(projectDir) {
+    if (fs.existsSync(path.join(projectDir, 'tasks'))) return true;
+    const metadataMarkers = [
+        'IRON_RULES.md',
+        'kb',
+        path.join('.vscode', 'settings.json')
+    ];
+    return metadataMarkers.some(marker => fs.existsSync(path.join(projectDir, marker)));
+}
+
+function countHotTierTasks(tasksDir) {
+    const counts = { backlog: 0, active: 0, completed: 0 };
+    if (!fs.existsSync(tasksDir)) return counts;
+
+    let files = [];
+    try {
+        files = fs.readdirSync(tasksDir).filter(f => f.endsWith('.md'));
+    } catch (e) {
+        return counts;
+    }
+
+    for (const file of files) {
+        try {
+            const content = fs.readFileSync(path.join(tasksDir, file), 'utf-8');
+            const parsed = parseTaskFrontmatter(content);
+            if (!parsed) continue;
+            if (BACKLOG_TASK_STATES.has(parsed.status)) {
+                counts.backlog += 1;
+            } else if (COMPLETED_TASK_STATES.has(parsed.status)) {
+                counts.completed += 1;
+            } else {
+                counts.active += 1;
+            }
+        } catch (e) {
+            // Ignore unreadable or malformed task files
+        }
+    }
+
+    return counts;
+}
 
 function normalizeSessionUuid(raw) {
     if (raw === undefined || raw === null) return null;
@@ -107,6 +207,53 @@ module.exports = async function(query) {
     const archivesIndexPath = process.env.AGY_ARCHIVES_INDEX || path.join(__dirname, '..', 'web', 'archives', 'archive_index.json');
     const tmpDir = process.env.AGY_TMP_DIR || '/tmp';
     const skipRemoteSync = process.env.AGY_SKIP_REMOTE_SYNC === '1';
+
+    if (action === 'list_projects') {
+        if (!fs.existsSync(projectsRoot)) {
+            return { success: true, projects: [] };
+        }
+
+        let entries = [];
+        try {
+            entries = fs.readdirSync(projectsRoot, { withFileTypes: true });
+        } catch (err) {
+            return { success: false, error: err.message };
+        }
+
+        const projects = [];
+        for (const entry of entries) {
+            if (!entry.name || entry.name.startsWith('.')) continue;
+
+            const projectDir = path.join(projectsRoot, entry.name);
+            let isDir = entry.isDirectory();
+            if (!isDir && entry.isSymbolicLink()) {
+                try {
+                    isDir = fs.statSync(projectDir).isDirectory();
+                } catch (e) {
+                    isDir = false;
+                }
+            }
+            if (!isDir) continue;
+            if (!hasValidProjectMetadata(projectDir)) continue;
+
+            const counts = countHotTierTasks(path.join(projectDir, 'tasks'));
+            const themeColor = await resolveProjectThemeColor(entry.name, projectDir);
+            projects.push({
+                name: entry.name,
+                themeColor: themeColor || null,
+                counts
+            });
+        }
+
+        projects.sort((a, b) => {
+            const aHasActive = a.counts.active > 0 ? 1 : 0;
+            const bHasActive = b.counts.active > 0 ? 1 : 0;
+            if (bHasActive !== aHasActive) return bHasActive - aHasActive;
+            return a.name.localeCompare(b.name);
+        });
+
+        return { success: true, projects };
+    }
 
     let targetDir = path.join(projectsRoot, rawProjectName);
 

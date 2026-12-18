@@ -11,6 +11,13 @@ let lastSidebarWarmAttempt = 0;
 let hasScheduledSidebarWarmRerender = false;
 let cachedReduxStore = null;
 
+// In-memory WeakMap state for async dot/folder color fetches (avoids DOM dataset attribute churn)
+let sidebarDotLoadingMap = new WeakMap();
+let sidebarDotResolvedNoneMap = new WeakMap();
+let legacySubDotLoadingMap = new WeakMap();
+let legacySubDotResolvedNoneMap = new WeakMap();
+let folderIconLoadingMap = new WeakMap();
+
 const SIDEBAR_ROW_SELECTOR = 'div[data-testid="conversation-row-sidebar"]';
 const IGNORED_PROJECT_NAMES = new Set([
     'general',
@@ -408,6 +415,20 @@ function createSidebarProjectDot(color, placement, projectKey) {
 /**
  * 1. 渲染侧边栏项目圆点（严格保持原本纯正主题色，不对指示灯做任何提亮篡改）
  */
+/**
+ * BUGFIX (Task #126 — Eliminate `data-ag-dot-loading` Attribute Churn & Uncolored Project Loop):
+ * 1. Problem Fixed: `renderSidebarDots()` previously stored in-flight state on `row.dataset.agDotLoading`
+ *    / `sub.dataset.agDotLoading` and deleted it in `.finally()`. When a project had no custom theme
+ *    color (`fetchColor()` resolved to null), no `.ag-project-dot` was inserted, causing every rAF
+ *    `renderAll()` tick to set and delete `data-ag-dot-loading` repeatedly (~726 mutations / 4s).
+ * 2. Resolution Method:
+ *    - Track in-flight fetches in memory via `sidebarDotLoadingMap` / `legacySubDotLoadingMap` (`WeakMap`)
+ *      instead of mutating DOM `data-ag-dot-loading` attributes.
+ *    - Cache resolved-empty results per `(element, projectPart)` in `sidebarDotResolvedNoneMap` /
+ *      `legacySubDotResolvedNoneMap` so uncolored projects skip re-fetching until the row's project changes.
+ * 3. Caveats: `_resetProjectDotsCachesForTesting()` resets all WeakMaps so unit tests stay deterministic.
+ *    Transient fetch errors (`.catch()`) are NOT cached as empty so temporary failures can recover.
+ */
 export function renderSidebarDots(deps = {}) {
     const fetchColor = deps.fetchThemeColor || fetchThemeColor;
 
@@ -432,15 +453,18 @@ export function renderSidebarDots(deps = {}) {
 
             if (!isPlacementMatch) {
                 existingDot.remove();
+                sidebarDotResolvedNoneMap.delete(row);
             } else {
                 const currentProject = resolveSidebarRowProject(row, sub, subtext, deps);
                 if (!currentProject) {
                     existingDot.remove();
+                    sidebarDotResolvedNoneMap.delete(row);
                     continue;
                 }
                 const prevProject = existingDot.dataset?.agDotProject || '';
                 if (prevProject && prevProject !== currentProject) {
                     existingDot.remove();
+                    sidebarDotResolvedNoneMap.delete(row);
                 } else {
                     if (sub) {
                         hideOfficialProjectGlyph(row, sub);
@@ -451,24 +475,38 @@ export function renderSidebarDots(deps = {}) {
         }
 
         const projectPart = resolveSidebarRowProject(row, sub, subtext, deps);
-        if (!projectPart) continue;
+        if (!projectPart) {
+            sidebarDotResolvedNoneMap.delete(row);
+            continue;
+        }
 
-        // 顺手把官方新增的 svg 图标隐藏掉
+        // 顺手把官方新增的 svg 图标隐藏掉（内部已做 display !== 'none' 幂等守卫）
         if (sub) {
             hideOfficialProjectGlyph(row, sub);
         }
 
-        // 防止异步等待期间重复注入（挂载在 row 上，兼容 sub 为 null 的置顶行）
-        if (row.dataset.agDotLoading) continue;
-        row.dataset.agDotLoading = projectPart;
+        // 已确认该项目无主题色时直接跳过，避免空转重拉与重复 DOM 操作
+        if (sidebarDotResolvedNoneMap.get(row) === projectPart) continue;
+
+        // 防止异步等待期间重复注入（使用 WeakMap 内存态，零 DOM 属性写入）
+        if (sidebarDotLoadingMap.get(row) === projectPart) continue;
+        sidebarDotLoadingMap.set(row, projectPart);
 
         Promise.resolve(fetchColor(projectPart))
             .then((color) => {
                 if (!row.isConnected || !targetContainer.isConnected) return;
-                if (!color) return;
+                const latestSub = findSidebarRowSubtitle(row);
+                const latestSubtext = row.getAttribute('data-subtext');
+                const latestProject = resolveSidebarRowProject(row, latestSub, latestSubtext, deps);
+                if (latestProject !== projectPart) return;
+
+                if (!color) {
+                    sidebarDotResolvedNoneMap.set(row, projectPart);
+                    return;
+                }
+                sidebarDotResolvedNoneMap.delete(row);
                 if (row.querySelector('.ag-project-dot')) return;
 
-                const latestSub = findSidebarRowSubtitle(row);
                 if (Boolean(latestSub) !== Boolean(sub)) return;
                 if (latestSub && latestSub !== targetContainer) return;
                 if (!latestSub) {
@@ -476,17 +514,13 @@ export function renderSidebarDots(deps = {}) {
                     if (latestTitleRow !== targetContainer) return;
                 }
 
-                const latestSubtext = row.getAttribute('data-subtext');
-                const latestProject = resolveSidebarRowProject(row, latestSub, latestSubtext, deps);
-                if (latestProject !== projectPart) return;
-
                 const dot = createSidebarProjectDot(color, expectedPlacement, projectPart);
                 targetContainer.prepend(dot);
             })
             .catch(() => {})
             .finally(() => {
-                if (row.dataset.agDotLoading === projectPart) {
-                    delete row.dataset.agDotLoading;
+                if (sidebarDotLoadingMap.get(row) === projectPart) {
+                    sidebarDotLoadingMap.delete(row);
                 }
             });
     }
@@ -508,13 +542,18 @@ export function renderSidebarDots(deps = {}) {
             svgIcon.style.display = 'none';
         }
 
-        if (sub.dataset.agDotLoading) continue;
-        sub.dataset.agDotLoading = 'true';
+        if (legacySubDotResolvedNoneMap.get(sub) === projectPart) continue;
+        if (legacySubDotLoadingMap.get(sub) === projectPart) continue;
+        legacySubDotLoadingMap.set(sub, projectPart);
 
         Promise.resolve(fetchColor(projectPart))
             .then((color) => {
                 if (!sub.isConnected) return;
-                if (!color) return;
+                if (!color) {
+                    legacySubDotResolvedNoneMap.set(sub, projectPart);
+                    return;
+                }
+                legacySubDotResolvedNoneMap.delete(sub);
                 if (sub.querySelector('.ag-project-dot')) return;
 
                 const dot = document.createElement('span');
@@ -535,7 +574,9 @@ export function renderSidebarDots(deps = {}) {
             })
             .catch(() => {})
             .finally(() => {
-                delete sub.dataset.agDotLoading;
+                if (legacySubDotLoadingMap.get(sub) === projectPart) {
+                    legacySubDotLoadingMap.delete(sub);
+                }
             });
     }
 }
@@ -558,6 +599,11 @@ export function _resetProjectDotsCachesForTesting() {
     lastSidebarWarmAttempt = 0;
     hasScheduledSidebarWarmRerender = false;
     cachedReduxStore = null;
+    sidebarDotLoadingMap = new WeakMap();
+    sidebarDotResolvedNoneMap = new WeakMap();
+    legacySubDotLoadingMap = new WeakMap();
+    legacySubDotResolvedNoneMap = new WeakMap();
+    folderIconLoadingMap = new WeakMap();
 }
 
 /**
@@ -776,9 +822,15 @@ export function initProjectDots() {
 
     const syncProjectFolderIconColor = (hostEl, iconEl, projectName, readCurrentName) => {
         if (!projectName) {
-            iconEl.style.removeProperty('color');
-            delete iconEl.dataset.agFolderProject;
-            delete iconEl.dataset.agFolderStatus;
+            if (iconEl.style.getPropertyValue('color')) {
+                iconEl.style.removeProperty('color');
+            }
+            if (iconEl.dataset && 'agFolderProject' in iconEl.dataset) {
+                delete iconEl.dataset.agFolderProject;
+            }
+            if (iconEl.dataset && 'agFolderStatus' in iconEl.dataset) {
+                delete iconEl.dataset.agFolderStatus;
+            }
             return;
         }
 
@@ -793,31 +845,45 @@ export function initProjectDots() {
 
         // 节点被 React 复用或就地切换为其他项目时，立即清除旧颜色避免闪烁错色
         if (prevProject && prevProject !== projectName) {
-            iconEl.style.removeProperty('color');
-            delete iconEl.dataset.agFolderStatus;
+            if (iconEl.style.getPropertyValue('color')) {
+                iconEl.style.removeProperty('color');
+            }
+            if ('agFolderStatus' in iconEl.dataset) {
+                delete iconEl.dataset.agFolderStatus;
+            }
         }
 
-        if (iconEl.dataset.agFolderLoading === projectName) return;
-        iconEl.dataset.agFolderLoading = projectName;
+        if (folderIconLoadingMap.get(iconEl) === projectName) return;
+        folderIconLoadingMap.set(iconEl, projectName);
 
         fetchThemeColor(projectName)
             .then((color) => {
                 if (!hostEl.isConnected || !iconEl.isConnected) return;
                 if (readCurrentName() !== projectName) return;
 
-                iconEl.dataset.agFolderProject = projectName;
+                if (iconEl.dataset.agFolderProject !== projectName) {
+                    iconEl.dataset.agFolderProject = projectName;
+                }
                 if (color) {
-                    iconEl.style.setProperty('color', color, 'important');
-                    iconEl.dataset.agFolderStatus = 'colored';
+                    if (iconEl.style.getPropertyValue('color') !== color) {
+                        iconEl.style.setProperty('color', color, 'important');
+                    }
+                    if (iconEl.dataset.agFolderStatus !== 'colored') {
+                        iconEl.dataset.agFolderStatus = 'colored';
+                    }
                 } else {
-                    iconEl.style.removeProperty('color');
-                    iconEl.dataset.agFolderStatus = 'none';
+                    if (iconEl.style.getPropertyValue('color')) {
+                        iconEl.style.removeProperty('color');
+                    }
+                    if (iconEl.dataset.agFolderStatus !== 'none') {
+                        iconEl.dataset.agFolderStatus = 'none';
+                    }
                 }
             })
             .catch(() => {})
             .finally(() => {
-                if (iconEl.dataset.agFolderLoading === projectName) {
-                    delete iconEl.dataset.agFolderLoading;
+                if (folderIconLoadingMap.get(iconEl) === projectName) {
+                    folderIconLoadingMap.delete(iconEl);
                 }
             });
     };
@@ -887,7 +953,75 @@ export function initProjectDots() {
         });
     };
 
-    const observer = new MutationObserver(() => {
+    /**
+     * BUGFIX (Task #126 — Persistent MutationObserver Noise Filtering):
+     * 1. Problem Fixed: The persistent `MutationObserver` on `document.body` previously called
+     *    `scheduleRender()` on every `childList` mutation, including pure Text-node edits,
+     *    our own `.ag-project-dot` / `.ag-mention-project-*` insertions, and unrelated
+     *    `#leviosa-collection-badge` / `#leviosa-perm-toast` widget mutations.
+     * 2. Resolution Method: Keep the observer permanently attached (never calling `disconnect()`),
+     *    inspect `records`, and skip `scheduleRender()` when every record only touches non-Element
+     *    nodes (`nodeType !== 1`) or strictly touches our own injected dots/badges or unrelated
+     *    `#leviosa-collection-badge` / `#leviosa-perm-toast` / `#ag-kitty-*` widgets.
+     * 3. Caveats: Any Element insertion/removal outside ignored widgets (e.g. React mounting
+     *    sidebar rows, mention menus, or project selector dropdowns) still triggers `scheduleRender()`.
+     */
+    const IGNORED_WIDGET_IDS = new Set([
+        'leviosa-collection-badge',
+        'leviosa-collection-button',
+        'leviosa-collection-panel',
+        'leviosa-perm-toast',
+        'ag-kitty-companion-toast',
+        'ag-selection-kitty-btn',
+        'ag-selection-kitty-divider',
+    ]);
+    const isOwnOrIgnoredDotNode = (node) => {
+        if (!node || node.nodeType !== 1) return false;
+        const id = typeof node.id === 'string' ? node.id : '';
+        if (IGNORED_WIDGET_IDS.has(id)) return true;
+        if (node.classList) {
+            if (
+                node.classList.contains('ag-project-dot') ||
+                node.classList.contains('ag-mention-project-dot') ||
+                node.classList.contains('ag-mention-project-badge') ||
+                node.classList.contains('ag-codeblock-kitty-btn')
+            ) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const isInsideIgnoredWidget = (el) => {
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+            if (isOwnOrIgnoredDotNode(cur)) return true;
+            cur = cur.parentElement;
+        }
+        return false;
+    };
+    const isProjectDotsRecordIgnorable = (record) => {
+        if (!record) return true;
+        const target = record.target;
+        const targetEl = target && target.nodeType === 1 ? target : (target && target.parentElement) || null;
+        if (isInsideIgnoredWidget(targetEl)) {
+            return true;
+        }
+        const added = record.addedNodes ? Array.from(record.addedNodes) : [];
+        const removed = record.removedNodes ? Array.from(record.removedNodes) : [];
+        const elementNodes = [
+            ...added.filter((n) => n && n.nodeType === 1),
+            ...removed.filter((n) => n && n.nodeType === 1),
+        ];
+        if (elementNodes.length === 0) {
+            return true;
+        }
+        return elementNodes.every(isOwnOrIgnoredDotNode);
+    };
+
+    const observer = new MutationObserver((records) => {
+        if (Array.isArray(records) && records.length > 0 && records.every(isProjectDotsRecordIgnorable)) {
+            return;
+        }
         scheduleRender();
     });
 

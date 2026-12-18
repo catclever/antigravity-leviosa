@@ -16,8 +16,11 @@ const PANE_TITLEBAR_SELECTOR = [
     'div.select-none.justify-between:has(button[data-testid="titlebar-more-actions"])',
     'div.select-none.justify-between:has([data-testid="breadcrumb-segment"])'
 ].join(', ');
-const paneStateMap = new WeakMap();
+let paneStateMap = new WeakMap();
 let currentProject = "";
+let previewProject = "";
+let checkAndSyncFn = null;
+let themeRequestSeq = 0;
 
 /**
  * Idempotently apply theme CSS variables onto a target element (e.g. documentElement or a pane titlebar).
@@ -161,7 +164,7 @@ export function getLeafPaneTitlebars(root = document) {
 function syncSplitPaneTitlebars() {
     const titlebars = getLeafPaneTitlebars(document);
 
-    if (titlebars.length <= 1) {
+    if (previewProject || titlebars.length <= 1) {
         for (const titlebarEl of titlebars) {
             clearThemeVars(titlebarEl);
             paneStateMap.delete(titlebarEl);
@@ -212,8 +215,41 @@ function syncSplitPaneTitlebars() {
 }
 
 async function syncTopbarTheme(projectName) {
+    const reqSeq = ++themeRequestSeq;
     const color = await fetchThemeColor(projectName);
+    if (reqSeq !== themeRequestSeq) return;
     applyThemeVars(document.documentElement, color);
+}
+
+/**
+ * Temporarily override the topbar theme color to preview another project (e.g. from the PM dashboard switcher).
+ * Pass null or "" to clear preview mode and immediately restore the active conversation's project color.
+ */
+export function setTopbarPreviewProject(projectName) {
+    const normalized = projectName ? String(projectName).trim() : '';
+
+    if (normalized) {
+        previewProject = normalized;
+        currentProject = '';
+        if (typeof checkAndSyncFn === 'function') {
+            checkAndSyncFn();
+        } else {
+            currentProject = normalized;
+            syncTopbarTheme(normalized);
+        }
+        return;
+    }
+
+    previewProject = '';
+    currentProject = '';
+    paneStateMap = new WeakMap();
+    themeRequestSeq += 1;
+
+    if (typeof checkAndSyncFn === 'function') {
+        checkAndSyncFn();
+    } else if (typeof document !== 'undefined') {
+        applyThemeVars(document.documentElement, null);
+    }
 }
 
 export function initTopbar() {
@@ -323,6 +359,16 @@ export function initTopbar() {
     document.head.appendChild(style);
 
     const checkAndSync = () => {
+        if (previewProject) {
+            const isVarMissing = !document.documentElement.style.getPropertyValue(TOPBAR_BG_VAR);
+            if (previewProject !== currentProject || isVarMissing) {
+                currentProject = previewProject;
+                syncTopbarTheme(previewProject);
+            }
+            syncSplitPaneTitlebars();
+            return;
+        }
+
         const activeState = resolveActiveProjectState();
 
         if (activeState.status === 'none') {
@@ -347,11 +393,82 @@ export function initTopbar() {
                 }
                 currentProject = foundProject;
                 syncTopbarTheme(currentProject);
+            } else if (!foundProject && document.documentElement.style.getPropertyValue(TOPBAR_BG_VAR)) {
+                applyThemeVars(document.documentElement, null);
             }
         }
 
         // 多分屏场景下，为每个独立分屏顶栏注入各自对应项目的主题色与文字对比度变量
         syncSplitPaneTitlebars();
+    };
+
+    checkAndSyncFn = checkAndSync;
+
+    /*
+     * [Bug Fix Document - Task idle_raf_polling_throttle_127]
+     * 1. Problem: topbar_color ran an unconditional 1500ms setInterval even while the Electron
+     *    window was unfocused/occluded (macOS launches Electron with CalculateNativeWinOcclusion
+     *    disabled, keeping document.hidden === false), and its MutationObserver scheduled rAF
+     *    syncs on every text/self-injected leviosa mutation.
+     * 2. Method: Added fast-skip filtering in the persistent MutationObserver for non-Element
+     *    and #leviosa-* / .leviosa-* nodes (excluding host .leviosa-settings-dialog-card), and
+     *    replaced the 1500ms interval with a focus/visibility-aware 5000ms safety timer that
+     *    pauses completely when unfocused or hidden, plus immediate scheduleSync() on popstate,
+     *    focus, and visibilitychange.
+     * 3. Caveat: Never disconnect the MutationObserver or remove the isVarMissing guard in
+     *    checkAndSync() (per spa-css-variables-loss.md).
+     */
+    const hasSelfLeviosaClass = (node) => {
+        if (!node) return false;
+        if (node.classList && typeof node.classList.forEach === 'function') {
+            let found = false;
+            node.classList.forEach((cls) => {
+                if (cls.startsWith('leviosa-') && cls !== 'leviosa-settings-dialog-card') {
+                    found = true;
+                }
+            });
+            return found;
+        }
+        if (typeof node.className === 'string' && node.className) {
+            return node.className.split(/\s+/).some(
+                (cls) => cls.startsWith('leviosa-') && cls !== 'leviosa-settings-dialog-card'
+            );
+        }
+        return false;
+    };
+
+    const isSelfLeviosaNode = (node) => {
+        if (!node || node.nodeType !== 1) return false;
+        if (typeof node.id === 'string' && node.id.startsWith('leviosa-')) return true;
+        if (hasSelfLeviosaClass(node)) return true;
+        if (typeof node.closest === 'function') {
+            if (node.closest('[id^="leviosa-"]')) return true;
+            const leviosaAncestor = node.closest('[class*="leviosa-"]');
+            if (leviosaAncestor && hasSelfLeviosaClass(leviosaAncestor)) return true;
+        }
+        return false;
+    };
+
+    const hasRelevantHostMutation = (records) => {
+        if (!Array.isArray(records) || records.length === 0) return false;
+        for (const m of records) {
+            if (m.target && isSelfLeviosaNode(m.target)) continue;
+            const added = m.addedNodes;
+            if (added) {
+                for (let i = 0; i < added.length; i++) {
+                    const n = added[i];
+                    if (n && n.nodeType === 1 && !isSelfLeviosaNode(n)) return true;
+                }
+            }
+            const removed = m.removedNodes;
+            if (removed) {
+                for (let i = 0; i < removed.length; i++) {
+                    const n = removed[i];
+                    if (n && n.nodeType === 1 && !isSelfLeviosaNode(n)) return true;
+                }
+            }
+        }
+        return false;
     };
 
     let rafId = null;
@@ -363,14 +480,52 @@ export function initTopbar() {
         });
     };
 
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver((records) => {
+        if (!hasRelevantHostMutation(records)) return;
         scheduleSync();
     });
     observer.observe(document.body, { childList: true, subtree: true });
-    
-    // 安全网：定期检查，防止 React 无缝路由（完全没有触发 body mutation，或在 mutation 后异步刷掉 style）
-    setInterval(checkAndSync, 1500);
 
+    const isWindowActive = () => {
+        if (typeof document === 'undefined') return false;
+        return !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
+    };
+
+    let safetyIntervalId = null;
+    const pauseSafetyTimer = () => {
+        if (safetyIntervalId !== null) {
+            clearInterval(safetyIntervalId);
+            safetyIntervalId = null;
+        }
+    };
+    const startSafetyTimer = () => {
+        if (safetyIntervalId !== null) return;
+        // 安全网：仅在窗口可见且聚焦时以 5000ms 低频检查，防止 React 无缝路由静默刷掉 inline style
+        safetyIntervalId = setInterval(() => {
+            if (!isWindowActive()) {
+                pauseSafetyTimer();
+                return;
+            }
+            checkAndSync();
+        }, 5000);
+    };
+    const syncActivityState = (triggerImmediateSync = false) => {
+        if (isWindowActive()) {
+            startSafetyTimer();
+            if (triggerImmediateSync) {
+                scheduleSync();
+            }
+        } else {
+            pauseSafetyTimer();
+        }
+    };
+
+    window.addEventListener('focus', () => syncActivityState(true));
+    window.addEventListener('blur', () => pauseSafetyTimer());
+    document.addEventListener('visibilitychange', () => syncActivityState(true));
+    window.addEventListener('popstate', () => scheduleSync());
+
+    syncActivityState(false);
     checkAndSync();
     setTimeout(checkAndSync, 600);
 }

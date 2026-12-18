@@ -5427,10 +5427,36 @@ export function initProjectPermissions() {
     maintainPermissionPromptButtons();
     maintainGlobalPermissionMergeControls();
 
+    /*
+     * [Bug Fix Document - Task idle_raf_polling_throttle_127]
+     * 1. Problem: Previously, a permanent 600ms setInterval ran 5 DOM/Redux scans continuously
+     *    even while unfocused/occluded (Electron disables CalculateNativeWinOcclusion on macOS),
+     *    a 60s setInterval repeatedly hit the TaiChi nocache=1 worker + GetMcpServerStates RPC
+     *    while unfocused, and the body MutationObserver woke up on every text or self-injected
+     *    #leviosa-* mutation.
+     * 2. Method: Added fast-skip filtering in the persistent MutationObserver (ignoring non-Element
+     *    and self-injected #leviosa-* nodes), kept Redux store.subscribe active 24/7 for instant
+     *    background auto-approval (with a self-clearing attach timer only until subscribed),
+     *    throttled active UI maintenance to 3000ms and worker/MCP sync to 180000ms, and paused
+     *    both intervals completely when the window is hidden or unfocused, re-syncing immediately
+     *    on focus/visibilitychange (with a >30s staleness guard for worker/MCP refresh).
+     * 3. Caveat: Never disconnect storeUnsubscribe on blur/hidden so background agent waiting
+     *    steps continue auto-approving immediately; never disconnect the main MutationObserver
+     *    except in __leviosaProjectPermCleanup.
+     */
+    let lastWorkerRefreshAt = 0;
+
+    const refreshWorkerAndMcp = () => {
+        lastWorkerRefreshAt = Date.now();
+        return loadAllProjectsFromWorker().then(() => fetchLiveMcpServerStates());
+    };
+
     // 1. Load project permission configs from Worker, unlock conversation-scoped permissions, & sync live MCP inventory
+    lastWorkerRefreshAt = Date.now();
     loadAllProjectsFromWorker().then(async () => {
         await unlockConversationScopedPermissions();
         await fetchLiveMcpServerStates();
+        lastWorkerRefreshAt = Date.now();
         maintainTopbarPermissionButton();
         maintainProjectSettingsCard();
         maintainPermissionPromptButtons();
@@ -5438,24 +5464,84 @@ export function initProjectPermissions() {
         scanAndAutoApproveWaitingSteps();
     });
 
-    // 2. Continuous MutationObserver (never disconnects across SPA routes, rAF-throttled)
-    let rafPending = false;
-    const observer = new MutationObserver(() => {
-        if (rafPending) return;
-        rafPending = true;
-        requestAnimationFrame(() => {
-            rafPending = false;
-            maintainTopbarPermissionButton();
-            maintainProjectSettingsCard();
-            maintainPermissionPromptButtons();
-            maintainGlobalPermissionMergeControls();
+    const isSelfLeviosaNode = (node) => {
+        if (!node || node.nodeType !== 1) return false;
+        if (typeof node.id === 'string' && node.id.startsWith('leviosa-')) return true;
+        if (typeof node.closest === 'function') {
+            if (node.closest('[id^="leviosa-"], .leviosa-global-perm-tools, .leviosa-global-merge-preview-box, .leviosa-prompt-project-expand')) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const hasRelevantHostMutation = (records) => {
+        if (!Array.isArray(records) || records.length === 0) return false;
+        for (const m of records) {
+            if (m.target && isSelfLeviosaNode(m.target)) continue;
+            const added = m.addedNodes;
+            if (added) {
+                for (let i = 0; i < added.length; i++) {
+                    const n = added[i];
+                    if (n && n.nodeType === 1 && !isSelfLeviosaNode(n)) return true;
+                }
+            }
+            const removed = m.removedNodes;
+            if (removed) {
+                for (let i = 0; i < removed.length; i++) {
+                    const n = removed[i];
+                    if (n && n.nodeType === 1 && !isSelfLeviosaNode(n)) return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // 2. Continuous MutationObserver (never disconnects across SPA routes, rAF-throttled + fast-skip)
+    let uiSyncRafId = null;
+    const runUiMaintenance = () => {
+        trySubscribeStore();
+        maintainTopbarPermissionButton();
+        maintainProjectSettingsCard();
+        maintainPermissionPromptButtons();
+        maintainGlobalPermissionMergeControls();
+        scanAndAutoApproveWaitingSteps();
+        if (isPopoverOpen && activeAnchorEl) {
+            positionPopover(activeAnchorEl);
+        }
+    };
+
+    const scheduleUiMaintenance = (includeAutoApprove = false) => {
+        if (uiSyncRafId) return;
+        uiSyncRafId = requestAnimationFrame(() => {
+            uiSyncRafId = null;
+            if (includeAutoApprove) {
+                runUiMaintenance();
+            } else {
+                maintainTopbarPermissionButton();
+                maintainProjectSettingsCard();
+                maintainPermissionPromptButtons();
+                maintainGlobalPermissionMergeControls();
+            }
         });
+    };
+
+    const observer = new MutationObserver((records) => {
+        if (!hasRelevantHostMutation(records)) return;
+        scheduleUiMaintenance(false);
     });
     observer.observe(document.body, { childList: true, subtree: true });
 
-    // 3. Subscribe to Redux store & run background auto-approval daemon every 600ms
+    // 3. Subscribe to Redux store immediately (stays active even when unfocused for instant background auto-approve)
+    let storeAttachInterval = null;
     const trySubscribeStore = () => {
-        if (storeUnsubscribe) return;
+        if (storeUnsubscribe) {
+            if (storeAttachInterval !== null) {
+                clearInterval(storeAttachInterval);
+                storeAttachInterval = null;
+            }
+            return true;
+        }
         const ag = getAgRuntime();
         if (ag && ag.store && typeof ag.store.subscribe === 'function') {
             let lastCheck = 0;
@@ -5466,26 +5552,86 @@ export function initProjectPermissions() {
                     scanAndAutoApproveWaitingSteps();
                 }
             });
+            if (storeAttachInterval !== null) {
+                clearInterval(storeAttachInterval);
+                storeAttachInterval = null;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    if (!trySubscribeStore()) {
+        // Only runs until Redux store mounts; clears itself immediately once subscribed so unfocused polling is 0
+        storeAttachInterval = setInterval(() => {
+            trySubscribeStore();
+        }, 1000);
+    }
+
+    // 4. Focus/visibility-aware background polling (macOS Electron disables CalculateNativeWinOcclusion)
+    const isWindowActive = () => {
+        if (typeof document === 'undefined') return false;
+        return !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
+    };
+
+    let daemonInterval = null;
+    let workerSyncInterval = null;
+
+    const pauseBackgroundTimers = () => {
+        if (daemonInterval !== null) {
+            clearInterval(daemonInterval);
+            daemonInterval = null;
+        }
+        if (workerSyncInterval !== null) {
+            clearInterval(workerSyncInterval);
+            workerSyncInterval = null;
         }
     };
 
-    const daemonInterval = setInterval(() => {
-        trySubscribeStore();
-        maintainTopbarPermissionButton();
-        maintainProjectSettingsCard();
-        maintainPermissionPromptButtons();
-        maintainGlobalPermissionMergeControls();
-        scanAndAutoApproveWaitingSteps();
-        if (isPopoverOpen && activeAnchorEl) {
-            positionPopover(activeAnchorEl);
+    const startBackgroundTimers = () => {
+        if (daemonInterval === null) {
+            daemonInterval = setInterval(() => {
+                if (!isWindowActive()) {
+                    pauseBackgroundTimers();
+                    return;
+                }
+                runUiMaintenance();
+            }, 3000);
         }
-    }, 600);
+        if (workerSyncInterval === null) {
+            workerSyncInterval = setInterval(() => {
+                if (!isWindowActive()) {
+                    pauseBackgroundTimers();
+                    return;
+                }
+                refreshWorkerAndMcp();
+            }, 180000);
+        }
+    };
 
-    // 4. Periodically refresh worker config & live MCP states in case ~/.gemini/config/projects/*.json or MCP states changed
-    const workerSyncInterval = setInterval(() => {
-        if (typeof document !== 'undefined' && document.hidden) return;
-        loadAllProjectsFromWorker().then(() => fetchLiveMcpServerStates());
-    }, 60000);
+    const onWindowActivityChange = (triggerSync = true) => {
+        if (isWindowActive()) {
+            startBackgroundTimers();
+            if (triggerSync) {
+                scheduleUiMaintenance(true);
+                if (Date.now() - lastWorkerRefreshAt > 30000) {
+                    refreshWorkerAndMcp();
+                }
+            }
+        } else {
+            pauseBackgroundTimers();
+        }
+    };
+
+    const onWindowFocus = () => onWindowActivityChange(true);
+    const onWindowBlur = () => pauseBackgroundTimers();
+    const onVisibilityChange = () => onWindowActivityChange(true);
+
+    window.addEventListener('focus', onWindowFocus);
+    window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    onWindowActivityChange(false);
 
     // 5. Global click/keydown listeners to close floating popover cleanly
     const onDocClick = (e) => {
@@ -5518,8 +5664,18 @@ export function initProjectPermissions() {
 
     window.__leviosaProjectPermCleanup = () => {
         observer.disconnect();
-        clearInterval(daemonInterval);
-        clearInterval(workerSyncInterval);
+        pauseBackgroundTimers();
+        if (storeAttachInterval !== null) {
+            clearInterval(storeAttachInterval);
+            storeAttachInterval = null;
+        }
+        if (uiSyncRafId) {
+            cancelAnimationFrame(uiSyncRafId);
+            uiSyncRafId = null;
+        }
+        window.removeEventListener('focus', onWindowFocus);
+        window.removeEventListener('blur', onWindowBlur);
+        document.removeEventListener('visibilitychange', onVisibilityChange);
         if (typeof storeUnsubscribe === 'function') {
             try { storeUnsubscribe(); } catch (e) {}
             storeUnsubscribe = null;

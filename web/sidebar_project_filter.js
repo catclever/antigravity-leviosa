@@ -87,6 +87,7 @@ const PROJECT_COLOR_CACHE = new Map();
 const IN_FLIGHT_COLOR_PROJECTS = new Set();
 const measuredExpandedBlockHeights = new Map();
 const boundScrollContainers = new WeakSet();
+let cachedLayoutMetrics = null;
 
 function escapeHtml(str) {
     if (str === undefined || str === null) return '';
@@ -1184,8 +1185,40 @@ function findScrollContainer(listContainer) {
     return listContainer ? listContainer.parentElement : null;
 }
 
+/**
+ * BUGFIX (Task #126 — Avoid Redundant Forced Reflows & Full-Document Style Cache Invalidation):
+ * 1. Problem Fixed: Calling `ensureStyles(doc)` on every sync unconditionally rewrote
+ *    `styleEl.textContent`, invalidating the entire document CSSOM cache right before
+ *    `measureNativeLayoutMetrics()` invoked `getBoundingClientRect()`, triggering 60-80ms
+ *    synchronous full-document `RecalcStyle + Layout` thrashing on every rAF tick.
+ * 2. Resolution Method:
+ *    - Cache `{ listContainer, headerOuter, childCount, headerTransform, rowHeight, convBaseY }`
+ *      inside `measureNativeLayoutMetrics()` once real layout dimensions are measured, reusing
+ *      the cached metrics while container identity, child count, and header transform are unchanged
+ *      (invalidated on `window` resize and `_resetFilterStateForTesting()` / `_setFilterStateForTesting()`).
+ *    - Hoist the stylesheet text into `SIDEBAR_FILTER_CSS` and guard `ensureStyles(doc)` so
+ *      `styleEl.textContent` is written only once per `<style>` element lifecycle.
+ * 3. Caveats: Whenever new layout-affecting structural changes occur (e.g. sidebar density toggle),
+ *    reset `cachedLayoutMetrics = null` so the next sync re-measures fresh geometry.
+ */
 function measureNativeLayoutMetrics(listContainer, headerOuter) {
+    const childCount = listContainer?.children ? listContainer.children.length : 0;
+    const headerTransform = headerOuter?.style?.transform || '';
+    if (
+        cachedLayoutMetrics &&
+        cachedLayoutMetrics.listContainer === listContainer &&
+        cachedLayoutMetrics.headerOuter === headerOuter &&
+        cachedLayoutMetrics.childCount === childCount &&
+        cachedLayoutMetrics.headerTransform === headerTransform
+    ) {
+        return {
+            rowHeight: cachedLayoutMetrics.rowHeight,
+            convBaseY: cachedLayoutMetrics.convBaseY,
+        };
+    }
+
     let rowHeight = DEFAULT_ROW_HEIGHT;
+    let measuredRow = false;
     const children = Array.from(listContainer?.children || []);
     const convDomIdx = children.indexOf(headerOuter);
 
@@ -1216,6 +1249,7 @@ function measureNativeLayoutMetrics(listContainer, headerOuter) {
         const measured = (rect && rect.height > 0 ? rect.height : 0) || Number(child.offsetHeight) || 0;
         if (measured > 30 && measured < 80) {
             rowHeight = measured;
+            measuredRow = true;
             break;
         }
     }
@@ -1230,18 +1264,21 @@ function measureNativeLayoutMetrics(listContainer, headerOuter) {
     const convBaseY =
         headerY !== null && headerHeight > 0 ? headerY + headerHeight : DEFAULT_CONV_BASE_Y;
 
+    if (measuredRow || headerHeight > 0) {
+        cachedLayoutMetrics = {
+            listContainer,
+            headerOuter,
+            childCount,
+            headerTransform,
+            rowHeight,
+            convBaseY,
+        };
+    }
+
     return { rowHeight, convBaseY };
 }
 
-function ensureStyles(doc = typeof document !== 'undefined' ? document : null) {
-    if (!doc || typeof doc.createElement !== 'function') return;
-    let styleEl = doc.getElementById(STYLE_ID);
-    if (!styleEl) {
-        styleEl = doc.createElement('style');
-        styleEl.id = STYLE_ID;
-        (doc.head || doc.documentElement).appendChild(styleEl);
-    }
-    styleEl.textContent = `
+const SIDEBAR_FILTER_CSS = `
         [${DATA_ACTIVE_LIST_ATTR}="true"] {
             height: auto !important;
             min-height: 100% !important;
@@ -1801,6 +1838,29 @@ function ensureStyles(doc = typeof document !== 'undefined' ? document : null) {
             border-left: 2px solid rgba(255, 255, 255, 0.16);
         }
     `;
+
+function ensureStyles(doc = typeof document !== 'undefined' ? document : null) {
+    if (!doc || typeof doc.createElement !== 'function') return;
+    let styleEl = doc.getElementById(STYLE_ID);
+    if (!styleEl) {
+        styleEl = doc.createElement('style');
+        styleEl.id = STYLE_ID;
+        styleEl.textContent = SIDEBAR_FILTER_CSS;
+        if (styleEl.dataset) {
+            styleEl.dataset.leviosaCssApplied = '1';
+        }
+        (doc.head || doc.documentElement).appendChild(styleEl);
+        return;
+    }
+    if (styleEl.dataset?.leviosaCssApplied === '1') {
+        return;
+    }
+    if (styleEl.textContent !== SIDEBAR_FILTER_CSS) {
+        styleEl.textContent = SIDEBAR_FILTER_CSS;
+    }
+    if (styleEl.dataset) {
+        styleEl.dataset.leviosaCssApplied = '1';
+    }
 }
 
 function getCachedProjectColor(projectName) {
@@ -1845,13 +1905,16 @@ function applyResolvedColorToDom(projectName, color, doc = typeof document !== '
     if (!doc || !projectName || !color) return;
     const dots = doc.querySelectorAll('[data-leviosa-project-dot]');
     for (const dot of dots) {
-        if (dot.getAttribute('data-leviosa-project-dot') === projectName) {
+        if (dot.getAttribute('data-leviosa-project-dot') === projectName && dot.style.backgroundColor !== color) {
             dot.style.backgroundColor = color;
         }
     }
     const borders = doc.querySelectorAll('[data-leviosa-project-border]');
     for (const borderEl of borders) {
-        if (borderEl.getAttribute('data-leviosa-project-border') === projectName) {
+        if (
+            borderEl.getAttribute('data-leviosa-project-border') === projectName &&
+            borderEl.style.borderLeftColor !== color
+        ) {
             borderEl.style.borderLeftColor = color;
         }
     }
@@ -2289,11 +2352,11 @@ export function closeDropdown(doc = typeof document !== 'undefined' ? document :
     isDropdownOpen = false;
     if (!doc) return;
     const dropdown = doc.getElementById(DROPDOWN_ID);
-    if (dropdown) {
+    if (dropdown && dropdown.style.display !== 'none') {
         dropdown.style.display = 'none';
     }
     const btn = doc.getElementById(TRIGGER_BTN_ID);
-    if (btn) {
+    if (btn && btn.hasAttribute?.('data-leviosa-dropdown-open')) {
         btn.removeAttribute('data-leviosa-dropdown-open');
     }
 }
@@ -2459,13 +2522,21 @@ function clearEmbeddedReflowArtifacts(doc, ctx) {
         wrapper.removeAttribute(DATA_HIDDEN_PROJ_WRAPPER_ATTR);
     }
     if (ctx && ctx.listContainer) {
-        ctx.listContainer.removeAttribute?.(DATA_EMBEDDED_REFLOW_ATTR);
-        ctx.listContainer.style?.removeProperty?.(CSS_VAR_REFLOW_HEIGHT);
+        if (ctx.listContainer.hasAttribute?.(DATA_EMBEDDED_REFLOW_ATTR)) {
+            ctx.listContainer.removeAttribute(DATA_EMBEDDED_REFLOW_ATTR);
+        }
+        if (ctx.listContainer.style?.getPropertyValue?.(CSS_VAR_REFLOW_HEIGHT)) {
+            ctx.listContainer.style.removeProperty(CSS_VAR_REFLOW_HEIGHT);
+        }
     }
     const reflowContainers = doc.querySelectorAll?.(`[${DATA_EMBEDDED_REFLOW_ATTR}]`) || [];
     for (const el of reflowContainers) {
-        el.removeAttribute(DATA_EMBEDDED_REFLOW_ATTR);
-        el.style?.removeProperty?.(CSS_VAR_REFLOW_HEIGHT);
+        if (el.hasAttribute?.(DATA_EMBEDDED_REFLOW_ATTR)) {
+            el.removeAttribute(DATA_EMBEDDED_REFLOW_ATTR);
+        }
+        if (el.style?.getPropertyValue?.(CSS_VAR_REFLOW_HEIGHT)) {
+            el.style.removeProperty(CSS_VAR_REFLOW_HEIGHT);
+        }
     }
     const indexedNodes = doc.querySelectorAll?.('div[data-index]') || [];
     for (const node of indexedNodes) {
@@ -2970,9 +3041,16 @@ export function syncSidebarFilterState(
         }
 
         const topOffset = measureListTopOffset(headerOuter, listContainer, listEl);
-        listEl.style.position = 'relative';
-        listEl.style.zIndex = '5';
-        listEl.style.paddingTop = `${topOffset}px`;
+        const nextPaddingTop = `${topOffset}px`;
+        if (listEl.style.position !== 'relative') {
+            listEl.style.position = 'relative';
+        }
+        if (listEl.style.zIndex !== '5') {
+            listEl.style.zIndex = '5';
+        }
+        if (listEl.style.paddingTop !== nextPaddingTop) {
+            listEl.style.paddingTop = nextPaddingTop;
+        }
 
         const signature = JSON.stringify({
             mode: 'filtered',
@@ -3439,7 +3517,10 @@ export function syncSidebarFilterState(
     if (listContainer.getAttribute(DATA_EMBEDDED_REFLOW_ATTR) !== 'true') {
         listContainer.setAttribute(DATA_EMBEDDED_REFLOW_ATTR, 'true');
     }
-    listContainer.style.setProperty(CSS_VAR_REFLOW_HEIGHT, `${reflowHeight}px`);
+    const nextHeightPx = `${reflowHeight}px`;
+    if (listContainer.style.getPropertyValue(CSS_VAR_REFLOW_HEIGHT) !== nextHeightPx) {
+        listContainer.style.setProperty(CSS_VAR_REFLOW_HEIGHT, nextHeightPx);
+    }
 
     lastRenderedListSignature = blocksSignature + '|' + fillersSignature;
 
@@ -3603,8 +3684,85 @@ export function initSidebarProjectFilter() {
 
     ensureReduxSubscription(document, () => scheduleSync(document));
 
+    /**
+     * BUGFIX (Task #126 — Persistent MutationObserver Record Filtering):
+     * 1. Problem Fixed: The persistent `MutationObserver` on `document.body` previously called
+     *    `scheduleSync(document)` unconditionally on every DOM mutation, waking up for unrelated
+     *    `#leviosa-*` widgets (e.g. `#leviosa-collection-badge`, `#leviosa-perm-toast`,
+     *    `#leviosa-pm-btn`, `#leviosa-history-counter`) and pure Text node updates outside the sidebar.
+     * 2. Resolution Method: Keep the observer permanently attached (never call `disconnect()`),
+     *    inspect `records`, and skip `scheduleSync(document)` when every record targets an unrelated
+     *    or self-owned `#leviosa-*`/`#ag-*` widget, is a pure Text-node mutation outside the sidebar,
+     *    or only inserts known auxiliary extension nodes (e.g. `.ag-project-dot`).
+     * 3. Caveats: Attribute mutations on native sidebar rows (`data-index`, `data-sidebar-row-id`,
+     *    `data-leviosa-collected`, `data-selected`) and removals of our filter button/layers still
+     *    pass through so SPA navigation and self-healing remain intact.
+     */
+    const isInsideLeviosaOrAgWidget = (el) => {
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+            const id = typeof cur.id === 'string' ? cur.id : '';
+            if (id.startsWith('leviosa-') || id.startsWith('ag-')) {
+                return true;
+            }
+            cur = cur.parentElement;
+        }
+        return false;
+    };
+    const isInsideSidebarContainer = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        if (typeof el.closest === 'function') {
+            return Boolean(el.closest('.bg-sidebar, nav, aside, [data-testid="sidebar"]'));
+        }
+        return false;
+    };
+    const isAuxiliaryExtensionNode = (node) => {
+        if (!node || node.nodeType !== 1) return false;
+        const id = typeof node.id === 'string' ? node.id : '';
+        if (id.startsWith('leviosa-') || id.startsWith('ag-')) {
+            return true;
+        }
+        if (node.classList) {
+            if (
+                node.classList.contains('ag-project-dot') ||
+                node.classList.contains('ag-mention-project-dot') ||
+                node.classList.contains('ag-mention-project-badge') ||
+                node.classList.contains('ag-codeblock-kitty-btn')
+            ) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const isSidebarFilterRecordIgnorable = (record) => {
+        if (!record) return true;
+        const target = record.target;
+        const targetEl = target && target.nodeType === 1 ? target : (target && target.parentElement) || null;
+        if (isInsideLeviosaOrAgWidget(targetEl)) {
+            return true;
+        }
+        if (record.type === 'childList') {
+            const added = record.addedNodes ? Array.from(record.addedNodes) : [];
+            const removed = record.removedNodes ? Array.from(record.removedNodes) : [];
+            const addedElements = added.filter((n) => n && n.nodeType === 1);
+            const removedElements = removed.filter((n) => n && n.nodeType === 1);
+
+            if (addedElements.length === 0 && removedElements.length === 0) {
+                if (!isInsideSidebarContainer(targetEl)) {
+                    return true;
+                }
+            } else if (removedElements.length === 0 && addedElements.every(isAuxiliaryExtensionNode)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     // Persistent MutationObserver (never calls disconnect()), throttled via rAF
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver((records) => {
+        if (Array.isArray(records) && records.length > 0 && records.every(isSidebarFilterRecordIgnorable)) {
+            return;
+        }
         scheduleSync(document);
     });
     if (document.body) {
@@ -3645,6 +3803,7 @@ export function initSidebarProjectFilter() {
         });
 
         window.addEventListener('resize', () => {
+            cachedLayoutMetrics = null;
             if (isDropdownOpen) {
                 const dropdown = document.getElementById(DROPDOWN_ID);
                 const btn = document.getElementById(TRIGGER_BTN_ID);
@@ -3695,6 +3854,7 @@ export function _setFilterStateForTesting(patch = {}) {
         }
     }
     lastRenderedListSignature = '';
+    cachedLayoutMetrics = null;
 }
 
 export function _resetFilterStateForTesting() {
@@ -3732,4 +3892,5 @@ export function _resetFilterStateForTesting() {
     PROJECT_COLOR_CACHE.clear();
     IN_FLIGHT_COLOR_PROJECTS.clear();
     measuredExpandedBlockHeights.clear();
+    cachedLayoutMetrics = null;
 }

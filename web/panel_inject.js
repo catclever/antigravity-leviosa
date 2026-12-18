@@ -2,6 +2,7 @@
  * web/panel_inject.js
  */
 import { extractActiveProjectName } from './project_opener.js';
+import { setTopbarPreviewProject } from './topbar_color.js';
 
 function escapeAttr(val) {
     if (val === undefined || val === null) return '';
@@ -41,6 +42,11 @@ export function initPanelInject() {
     let panel = null;
     let animationFrameId = null;
     let cachedReactNavigate = null;
+    let activeViewProject = null;
+    let isSwitcherExpanded = false;
+    let projectsList = [];
+    let projectsFetchSeq = 0;
+    let tasksFetchSeq = 0;
     const expandedCompletedArchivedProjects = new Set();
 
     function getCurrentConversationUuid() {
@@ -213,6 +219,148 @@ export function initPanelInject() {
                 color: rgba(156, 163, 175, 0.78);
                 border: 1px solid rgba(255, 255, 255, 0.10);
             }
+            #leviosa-pm-switcher-bar {
+                position: absolute;
+                top: 8px;
+                left: 12px;
+                z-index: 30;
+                display: inline-flex;
+                flex-direction: column;
+                align-items: flex-start;
+            }
+            .leviosa-pm-color-dot {
+                width: 7px;
+                height: 7px;
+                border-radius: 9999px;
+                flex-shrink: 0;
+            }
+            #leviosa-pm-switcher-trigger.is-collapsed {
+                width: 26px;
+                height: 26px;
+                padding: 0;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                gap: 2px;
+                border-radius: 7px;
+                background-color: rgba(16, 20, 28, 0.52);
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                color: rgba(209, 213, 219, 0.78);
+                backdrop-filter: blur(14px) saturate(150%);
+                -webkit-backdrop-filter: blur(14px) saturate(150%);
+                opacity: 0.78;
+                cursor: pointer;
+                transition: opacity 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+            }
+            #leviosa-pm-switcher-trigger.is-collapsed:hover,
+            #leviosa-pm-switcher-trigger.is-collapsed:focus-visible {
+                opacity: 1;
+                background-color: rgba(16, 20, 28, 0.82);
+                border-color: rgba(255, 255, 255, 0.22);
+                color: #ffffff;
+                outline: none;
+            }
+            #leviosa-pm-switcher-capsule {
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+                padding: 3px 8px;
+                border-radius: 9999px;
+                background-color: rgba(16, 20, 28, 0.86);
+                border: 1px solid rgba(255, 255, 255, 0.18);
+                backdrop-filter: blur(18px) saturate(160%);
+                -webkit-backdrop-filter: blur(18px) saturate(160%);
+                box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+            }
+            #leviosa-pm-switcher-trigger.is-expanded {
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+                background: transparent;
+                border: none;
+                padding: 1px 2px;
+                color: #f3f4f6;
+                font-size: 11px;
+                line-height: 16px;
+                font-weight: 500;
+                cursor: pointer;
+                outline: none;
+                max-width: 220px;
+            }
+            #leviosa-pm-switcher-trigger.is-expanded:hover {
+                color: #ffffff;
+            }
+            #leviosa-pm-reset-project-btn {
+                background-color: rgba(255, 255, 255, 0.08);
+                color: rgba(209, 213, 219, 0.92);
+                border: 1px solid rgba(255, 255, 255, 0.14);
+                border-radius: 9999px;
+                padding: 1px 6px;
+                font-size: 10px;
+                line-height: 14px;
+                cursor: pointer;
+                flex-shrink: 0;
+                transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+            }
+            #leviosa-pm-reset-project-btn:hover {
+                background-color: rgba(59, 130, 246, 0.24);
+                border-color: rgba(96, 165, 250, 0.48);
+                color: #ffffff;
+            }
+            #leviosa-pm-switcher-dropdown {
+                margin-top: 6px;
+                width: 236px;
+                max-height: 196px;
+                overflow-y: auto;
+                overscroll-behavior: contain;
+                display: flex;
+                flex-direction: column;
+                gap: 2px;
+                padding: 4px;
+                border-radius: 0.625rem;
+                background-color: rgba(16, 20, 28, 0.94);
+                border: 1px solid rgba(255, 255, 255, 0.16);
+                box-shadow: 0 16px 40px rgba(0, 0, 0, 0.60);
+                backdrop-filter: blur(20px) saturate(180%);
+                -webkit-backdrop-filter: blur(20px) saturate(180%);
+                scrollbar-width: thin;
+                scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+            }
+            #leviosa-pm-switcher-dropdown::-webkit-scrollbar {
+                width: 4px;
+            }
+            #leviosa-pm-switcher-dropdown::-webkit-scrollbar-track {
+                background: transparent;
+            }
+            #leviosa-pm-switcher-dropdown::-webkit-scrollbar-thumb {
+                background: rgba(255, 255, 255, 0.20);
+                border-radius: 9999px;
+            }
+            .leviosa-pm-option {
+                width: 100%;
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                padding: 5px 8px;
+                border-radius: 0.375rem;
+                background: transparent;
+                border: none;
+                color: #e5e7eb;
+                font-size: 11px;
+                line-height: 16px;
+                cursor: pointer;
+                text-align: left;
+                transition: background-color 0.12s ease, color 0.12s ease;
+            }
+            .leviosa-pm-option:hover {
+                background-color: rgba(255, 255, 255, 0.08);
+                color: #ffffff;
+            }
+            .leviosa-pm-option.is-selected {
+                background-color: rgba(59, 130, 246, 0.24);
+                color: #ffffff;
+                font-weight: 600;
+            }
         `;
         document.head.appendChild(style);
     }
@@ -229,6 +377,35 @@ export function initPanelInject() {
 
     tryInjectPmBtn();
 
+    const isSelfLeviosaNode = (node) => {
+        if (!node || node.nodeType !== 1) return false;
+        if (typeof node.id === 'string' && node.id.startsWith('leviosa-')) return true;
+        if (typeof node.closest === 'function' && node.closest('[id^="leviosa-"]')) return true;
+        return false;
+    };
+
+    const hasRelevantHostMutation = (records) => {
+        if (!Array.isArray(records) || records.length === 0) return false;
+        for (const m of records) {
+            if (m.target && isSelfLeviosaNode(m.target)) continue;
+            const added = m.addedNodes;
+            if (added) {
+                for (let i = 0; i < added.length; i++) {
+                    const n = added[i];
+                    if (n && n.nodeType === 1 && !isSelfLeviosaNode(n)) return true;
+                }
+            }
+            const removed = m.removedNodes;
+            if (removed) {
+                for (let i = 0; i < removed.length; i++) {
+                    const n = removed[i];
+                    if (n && n.nodeType === 1 && !isSelfLeviosaNode(n)) return true;
+                }
+            }
+        }
+        return false;
+    };
+
     let rafId = null;
     const scheduleInject = () => {
         if (document.getElementById('leviosa-pm-btn')) return;
@@ -239,7 +416,9 @@ export function initPanelInject() {
         });
     };
 
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver((records) => {
+        if (document.getElementById('leviosa-pm-btn')) return;
+        if (!hasRelevantHostMutation(records)) return;
         scheduleInject();
     });
 
@@ -333,7 +512,7 @@ export function initPanelInject() {
 
         const content = document.createElement('div');
         content.id = 'leviosa-pm-content';
-        content.className = "flex-1 overflow-y-auto p-4 bg-transparent flex flex-col gap-4 relative z-10";
+        content.className = "flex-1 min-h-0 overflow-hidden p-4 bg-transparent flex flex-col gap-3 relative z-10";
 
         panel.appendChild(bgLayer);
         panel.appendChild(content);
@@ -342,6 +521,13 @@ export function initPanelInject() {
 
         document.addEventListener('click', (e) => {
             if (!isOpen) return;
+            if (isSwitcherExpanded) {
+                const switcherBar = document.getElementById('leviosa-pm-switcher-bar');
+                if (switcherBar && !switcherBar.contains(e.target)) {
+                    isSwitcherExpanded = false;
+                    renderProjectSwitcher();
+                }
+            }
             if (wrapper.contains(e.target)) return;
             if (document.getElementById('leviosa-pm-btn')?.contains(e.target)) return;
 
@@ -358,28 +544,80 @@ export function initPanelInject() {
 
             togglePanel();
         });
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && isOpen && isSwitcherExpanded) {
+                e.stopPropagation();
+                isSwitcherExpanded = false;
+                renderProjectSwitcher();
+            }
+        });
     }
 
+    /*
+     * [Bug Fix Document - Task idle_raf_polling_throttle_127]
+     * 1. Problem: Previously, opening the PM panel started an unconditional self-recursing
+     *    requestAnimationFrame(layoutLoop) running at 60-120 FPS while idle, rescanning every
+     *    .flex-col element via getBoundingClientRect() every 500ms and rewriting 6 inline style
+     *    properties on every frame.
+     * 2. Method: Replaced the infinite rAF loop with an event-driven, single-shot coalesced
+     *    scheduleLayoutUpdate() driven by ResizeObserver (documentElement, body, #root, sidebars,
+     *    aux-pane-split), window resize, and a debounced MutationObserver (skipping non-Element
+     *    and #leviosa-* self-mutations) to detect right-sidebar mount/unmount. Inline style writes
+     *    are now strictly idempotent (setStyleIfChanged), and all panel layout observers/listeners
+     *    disconnect cleanly when the panel closes.
+     * 3. Caveat: Keep the top-level button-injection MutationObserver persistent across SPA routes
+     *    (never disconnect it); only the panel-scoped layout observers disconnect on panel close.
+     */
     let cachedRightSidebar = null;
-    let lastSidebarScan = 0;
+    let sidebarNeedsRescan = true;
+    let layoutResizeObserver = null;
+    let layoutMutationObserver = null;
+    let layoutObservedSidebar = null;
+    let layoutMutationDebounceTimer = null;
 
-    function detectRightSidebar() {
-        const now = Date.now();
-        if (cachedRightSidebar && document.body.contains(cachedRightSidebar) && now - lastSidebarScan < 500) {
-            return cachedRightSidebar;
+    function setStyleIfChanged(el, prop, value) {
+        if (el && el.style && el.style[prop] !== value) {
+            el.style[prop] = value;
         }
-        lastSidebarScan = now;
+    }
+
+    function syncObservedRightSidebar(sidebar) {
+        if (!layoutResizeObserver) return;
+        if (sidebar !== layoutObservedSidebar) {
+            if (layoutObservedSidebar) {
+                try { layoutResizeObserver.unobserve(layoutObservedSidebar); } catch (e) {}
+            }
+            layoutObservedSidebar = sidebar || null;
+            if (layoutObservedSidebar) {
+                try { layoutResizeObserver.observe(layoutObservedSidebar); } catch (e) {}
+            }
+        }
+    }
+
+    function detectRightSidebar(forceRescan = false) {
+        if (!forceRescan && !sidebarNeedsRescan) {
+            if (cachedRightSidebar && document.body && document.body.contains(cachedRightSidebar)) {
+                return cachedRightSidebar;
+            }
+            if (!cachedRightSidebar) {
+                return null;
+            }
+        }
+        sidebarNeedsRescan = false;
 
         const candidates = document.querySelectorAll('aside, section, [id*="idePanel"], [id*="Side"], [data-testid*="sidebar"], [data-testid*="panel"], .border-l, .flex-col');
         let bestCandidate = null;
+        let bestLeft = Infinity;
 
         for (const el of candidates) {
             const rect = el.getBoundingClientRect();
             if (rect.height > window.innerHeight * 0.4 && rect.width > 50 && rect.width < window.innerWidth * 0.5) {
                 if (window.innerWidth - rect.right < 25) {
                     if (rect.left > window.innerWidth / 2 && rect.left < window.innerWidth) {
-                        if (!bestCandidate || rect.left < bestCandidate.getBoundingClientRect().left) {
+                        if (!bestCandidate || rect.left < bestLeft) {
                             bestCandidate = el;
+                            bestLeft = rect.left;
                         }
                     }
                 }
@@ -387,10 +625,12 @@ export function initPanelInject() {
         }
 
         cachedRightSidebar = bestCandidate;
+        syncObservedRightSidebar(bestCandidate);
         return bestCandidate;
     }
 
-    function updateLayout() {
+    function updateLayout(forceSidebarRescan = false) {
+        if (!wrapper) return;
         const searchBtn = document.querySelector('[data-testid="sidebar-search-button"]');
         let topOffset = 44;
         if (searchBtn) {
@@ -400,7 +640,7 @@ export function initPanelInject() {
 
         let rightEdge = window.innerWidth;
 
-        const sidebar = detectRightSidebar();
+        const sidebar = detectRightSidebar(forceSidebarRescan);
         if (sidebar) {
             const sbLeft = sidebar.getBoundingClientRect().left;
             if (sbLeft > 0 && sbLeft < rightEdge) {
@@ -408,43 +648,297 @@ export function initPanelInject() {
             }
         }
 
-        wrapper.style.top = `${topOffset}px`;
-        wrapper.style.left = '0px';
-        wrapper.style.width = `${rightEdge}px`;
+        setStyleIfChanged(wrapper, 'top', `${topOffset}px`);
+        setStyleIfChanged(wrapper, 'left', '0px');
+        setStyleIfChanged(wrapper, 'width', `${rightEdge}px`);
 
         const bgLayer = document.getElementById('leviosa-pm-bg');
         if (bgLayer) {
-            bgLayer.style.top = `-${topOffset}px`;
-            bgLayer.style.width = `${window.innerWidth}px`;
-            bgLayer.style.height = `${window.innerHeight}px`;
+            setStyleIfChanged(bgLayer, 'top', `-${topOffset}px`);
+            setStyleIfChanged(bgLayer, 'width', `${window.innerWidth}px`);
+            setStyleIfChanged(bgLayer, 'height', `${window.innerHeight}px`);
         }
     }
 
-    function layoutLoop() {
+    function scheduleLayoutUpdate(options) {
         if (!isOpen) return;
-        updateLayout();
-        animationFrameId = requestAnimationFrame(layoutLoop);
+        if (options && options.rescanSidebar) {
+            sidebarNeedsRescan = true;
+        }
+        if (animationFrameId) return;
+        animationFrameId = requestAnimationFrame(() => {
+            animationFrameId = null;
+            if (!isOpen) return;
+            updateLayout(sidebarNeedsRescan);
+        });
+    }
+
+    const onWindowResize = () => {
+        scheduleLayoutUpdate({ rescanSidebar: true });
+    };
+
+    function detachLayoutObservers() {
+        window.removeEventListener('resize', onWindowResize);
+        if (layoutResizeObserver) {
+            try { layoutResizeObserver.disconnect(); } catch (e) {}
+            layoutResizeObserver = null;
+        }
+        layoutObservedSidebar = null;
+        if (layoutMutationObserver) {
+            try { layoutMutationObserver.disconnect(); } catch (e) {}
+            layoutMutationObserver = null;
+        }
+        if (layoutMutationDebounceTimer) {
+            clearTimeout(layoutMutationDebounceTimer);
+            layoutMutationDebounceTimer = null;
+        }
+        if (animationFrameId) {
+            cancelAnimationFrame(animationFrameId);
+            animationFrameId = null;
+        }
+    }
+
+    function attachLayoutObservers() {
+        detachLayoutObservers();
+        sidebarNeedsRescan = false;
+
+        window.addEventListener('resize', onWindowResize);
+
+        if (typeof ResizeObserver === 'function') {
+            layoutResizeObserver = new ResizeObserver(() => {
+                scheduleLayoutUpdate();
+            });
+            const observeTarget = (el) => {
+                if (!el) return;
+                try { layoutResizeObserver.observe(el); } catch (e) {}
+            };
+            observeTarget(document.documentElement);
+            observeTarget(document.body);
+            observeTarget(document.getElementById('root'));
+            observeTarget(document.querySelector('nav, aside, [data-testid="sidebar"], .bg-sidebar'));
+            observeTarget(document.querySelector('[data-testid="aux-pane-split"]'));
+            if (cachedRightSidebar && document.body && document.body.contains(cachedRightSidebar)) {
+                syncObservedRightSidebar(cachedRightSidebar);
+            }
+        }
+
+        if (typeof MutationObserver === 'function' && document.body) {
+            layoutMutationObserver = new MutationObserver((records) => {
+                if (!isOpen || !hasRelevantHostMutation(records)) return;
+                if (layoutMutationDebounceTimer) clearTimeout(layoutMutationDebounceTimer);
+                layoutMutationDebounceTimer = setTimeout(() => {
+                    layoutMutationDebounceTimer = null;
+                    scheduleLayoutUpdate({ rescanSidebar: true });
+                }, 120);
+            });
+            layoutMutationObserver.observe(document.body, { childList: true, subtree: true });
+        }
     }
 
     function togglePanel() {
         isOpen = !isOpen;
         if (isOpen) {
-            updateLayout();
-            wrapper.style.height = '60vh';
-            wrapper.style.pointerEvents = 'auto';
-            panel.style.transform = 'translateY(0)';
-            fetchAndRenderData();
+            activeViewProject = getCurrentProjectName() || null;
+            isSwitcherExpanded = false;
+            updateLayout(true);
+            setStyleIfChanged(wrapper, 'height', '60vh');
+            setStyleIfChanged(wrapper, 'pointerEvents', 'auto');
+            setStyleIfChanged(panel, 'transform', 'translateY(0)');
+            loadPanelData({ refreshProjects: true });
 
-            layoutLoop();
+            attachLayoutObservers();
         } else {
-            panel.style.transform = 'translateY(-100%)';
-            wrapper.style.pointerEvents = 'none';
-            setTimeout(() => { if (!isOpen) wrapper.style.height = '0'; }, 300);
+            isSwitcherExpanded = false;
+            setTopbarPreviewProject(null);
+            setStyleIfChanged(panel, 'transform', 'translateY(-100%)');
+            setStyleIfChanged(wrapper, 'pointerEvents', 'none');
+            setTimeout(() => { if (!isOpen) setStyleIfChanged(wrapper, 'height', '0'); }, 300);
 
-            if (animationFrameId) {
-                cancelAnimationFrame(animationFrameId);
-                animationFrameId = null;
+            detachLayoutObservers();
+        }
+    }
+
+    function ensurePanelStructure(contentNode) {
+        let switcherBar = panel ? panel.querySelector('#leviosa-pm-switcher-bar') : document.getElementById('leviosa-pm-switcher-bar');
+        let boardNode = contentNode.querySelector('#leviosa-pm-board');
+
+        if (!switcherBar && panel) {
+            switcherBar = document.createElement('div');
+            switcherBar.id = 'leviosa-pm-switcher-bar';
+            panel.appendChild(switcherBar);
+        }
+
+        if (!boardNode) {
+            contentNode.innerHTML = '';
+            boardNode = document.createElement('div');
+            boardNode.id = 'leviosa-pm-board';
+            boardNode.className = 'flex-1 min-h-0 overflow-y-auto';
+            contentNode.appendChild(boardNode);
+        }
+
+        return { switcherBar, boardNode };
+    }
+
+    function getMergedProjectOptions() {
+        const sessionProject = getCurrentProjectName();
+        const optionMap = new Map();
+
+        for (const p of projectsList) {
+            if (p && p.name) {
+                optionMap.set(p.name, p);
             }
+        }
+
+        for (const fallbackName of [sessionProject, activeViewProject]) {
+            if (fallbackName && !optionMap.has(fallbackName)) {
+                optionMap.set(fallbackName, {
+                    name: fallbackName,
+                    themeColor: null,
+                    counts: null
+                });
+            }
+        }
+
+        return Array.from(optionMap.values());
+    }
+
+    function renderProjectSwitcher() {
+        const content = document.getElementById('leviosa-pm-content');
+        if (!content) return;
+        const { switcherBar } = ensurePanelStructure(content);
+        if (!switcherBar) return;
+
+        const sessionProject = getCurrentProjectName();
+        const options = getMergedProjectOptions();
+        const selectedProject = activeViewProject || '';
+        const activeMeta = options.find(p => p.name === selectedProject) || null;
+        const dotColor = activeMeta?.themeColor || 'rgba(148, 163, 184, 0.55)';
+        const dotGlow = activeMeta?.themeColor ? `0 0 8px ${activeMeta.themeColor}` : 'none';
+
+        if (!isSwitcherExpanded) {
+            const tooltip = selectedProject ? `切换项目 (${selectedProject})` : '切换项目';
+            switcherBar.innerHTML = `
+                <button id="leviosa-pm-switcher-trigger"
+                        type="button"
+                        class="is-collapsed"
+                        aria-haspopup="listbox"
+                        aria-expanded="false"
+                        title="${escapeAttr(tooltip)}">
+                    <span class="leviosa-pm-color-dot" style="background-color: ${escapeAttr(dotColor)}; box-shadow: ${escapeAttr(dotGlow)};"></span>
+                    <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="opacity: 0.78;"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                </button>
+            `;
+        } else {
+            const showResetBtn = Boolean(sessionProject && activeViewProject && activeViewProject !== sessionProject);
+            const resetBtnHtml = showResetBtn
+                ? `<button id="leviosa-pm-reset-project-btn" type="button" title="回到当前会话项目 (${escapeAttr(sessionProject)})">↺ 回到当前项目</button>`
+                : '';
+
+            const optionsHtml = options.length > 0
+                ? options.map(p => {
+                    const isSelected = p.name === selectedProject;
+                    const pDotColor = p.themeColor || 'rgba(148, 163, 184, 0.45)';
+                    const pDotGlow = p.themeColor ? `0 0 6px ${p.themeColor}` : 'none';
+                    const countsHtml = p.counts
+                        ? `<span class="text-[10px] opacity-65 shrink-0 font-mono">${p.counts.active}/${p.counts.backlog}</span>`
+                        : '';
+                    return `
+                        <button type="button"
+                                role="option"
+                                aria-selected="${isSelected ? 'true' : 'false'}"
+                                data-project="${escapeAttr(p.name)}"
+                                class="leviosa-pm-option${isSelected ? ' is-selected' : ''}">
+                            <span class="leviosa-pm-color-dot" style="background-color: ${escapeAttr(pDotColor)}; box-shadow: ${escapeAttr(pDotGlow)};"></span>
+                            <span class="truncate flex-1 text-left">${escapeAttr(p.name)}</span>
+                            ${countsHtml}
+                        </button>
+                    `;
+                }).join('')
+                : `<div class="text-[11px] text-muted-foreground/70 px-2 py-2 text-center">暂无可用项目</div>`;
+
+            switcherBar.innerHTML = `
+                <div id="leviosa-pm-switcher-capsule">
+                    <button id="leviosa-pm-switcher-trigger"
+                            type="button"
+                            class="is-expanded"
+                            aria-haspopup="listbox"
+                            aria-expanded="true"
+                            title="收起项目切换器">
+                        <span class="leviosa-pm-color-dot" style="background-color: ${escapeAttr(dotColor)}; box-shadow: ${escapeAttr(dotGlow)};"></span>
+                        <span class="truncate">${escapeAttr(selectedProject || '选择项目...')}</span>
+                        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="opacity: 0.72; flex-shrink: 0;"><polyline points="18 15 12 9 6 15"></polyline></svg>
+                    </button>
+                    ${resetBtnHtml}
+                </div>
+                <div id="leviosa-pm-switcher-dropdown" role="listbox" aria-label="切换预览项目">
+                    ${optionsHtml}
+                </div>
+            `;
+        }
+
+        const triggerBtn = switcherBar.querySelector('#leviosa-pm-switcher-trigger');
+        if (triggerBtn) {
+            triggerBtn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                isSwitcherExpanded = !isSwitcherExpanded;
+                renderProjectSwitcher();
+            });
+        }
+
+        const optionBtns = switcherBar.querySelectorAll('.leviosa-pm-option[role="option"]');
+        for (const optBtn of optionBtns) {
+            optBtn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const nextProject = optBtn.getAttribute('data-project') || null;
+                activeViewProject = nextProject;
+                isSwitcherExpanded = false;
+                const currentSessionProj = getCurrentProjectName();
+                if (activeViewProject && activeViewProject !== currentSessionProj) {
+                    setTopbarPreviewProject(activeViewProject);
+                } else {
+                    setTopbarPreviewProject(null);
+                }
+                renderProjectSwitcher();
+                fetchAndRenderData();
+            });
+        }
+
+        const resetBtn = switcherBar.querySelector('#leviosa-pm-reset-project-btn');
+        if (resetBtn) {
+            resetBtn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                activeViewProject = getCurrentProjectName() || null;
+                isSwitcherExpanded = false;
+                setTopbarPreviewProject(null);
+                renderProjectSwitcher();
+                fetchAndRenderData();
+            });
+        }
+    }
+
+    async function fetchProjectsList() {
+        const reqSeq = ++projectsFetchSeq;
+        try {
+            const res = await fetch(`${API_BASE}?action=list_projects&nocache=1`);
+            const data = await res.json();
+            if (reqSeq !== projectsFetchSeq) return;
+            if (data && data.success && Array.isArray(data.projects)) {
+                projectsList = data.projects;
+                renderProjectSwitcher();
+            }
+        } catch (e) {
+            // Gracefully keep fallback option(s) when list_projects fails
+        }
+    }
+
+    function loadPanelData({ refreshProjects = false } = {}) {
+        renderProjectSwitcher();
+        fetchAndRenderData();
+        if (refreshProjects || projectsList.length === 0) {
+            fetchProjectsList();
         }
     }
 
@@ -500,13 +994,14 @@ export function initPanelInject() {
     };
 
     window.leviosaCompleteTask = async function(taskId) {
-        const currentProject = getCurrentProjectName();
-        if (!currentProject) return;
+        const targetProject = activeViewProject || getCurrentProjectName();
+        if (!targetProject) return;
         try {
-            const res = await fetch(`${API_BASE}?action=complete_task&project=${encodeURIComponent(currentProject)}&task=${encodeURIComponent(taskId)}`);
+            const res = await fetch(`${API_BASE}?action=complete_task&project=${encodeURIComponent(targetProject)}&task=${encodeURIComponent(taskId)}`);
             const data = await res.json();
             if (data.success) {
                 fetchAndRenderData();
+                fetchProjectsList();
             }
         } catch (e) {}
     };
@@ -515,13 +1010,14 @@ export function initPanelInject() {
         if (!window.confirm(`确定要放弃并删除任务 [${taskId}] 吗？\n此操作将直接物理删除该任务文件，且无法恢复。`)) {
             return;
         }
-        const currentProject = getCurrentProjectName();
-        if (!currentProject) return;
+        const targetProject = activeViewProject || getCurrentProjectName();
+        if (!targetProject) return;
         try {
-            const res = await fetch(`${API_BASE}?action=abandon_task&project=${encodeURIComponent(currentProject)}&task=${encodeURIComponent(taskId)}`);
+            const res = await fetch(`${API_BASE}?action=abandon_task&project=${encodeURIComponent(targetProject)}&task=${encodeURIComponent(taskId)}`);
             const data = await res.json();
             if (data.success) {
                 fetchAndRenderData();
+                fetchProjectsList();
             } else {
                 alert(`删除失败: ${data.error || '未知错误'}`);
             }
@@ -531,10 +1027,10 @@ export function initPanelInject() {
     };
 
     window.leviosaOpenTask = async function(taskId, fullPath) {
-        const currentProject = getCurrentProjectName();
+        const targetProject = activeViewProject || getCurrentProjectName();
         try {
-            if (currentProject) {
-                const res = await fetch(`${API_BASE}?action=open_task&project=${encodeURIComponent(currentProject)}&task=${encodeURIComponent(taskId)}`);
+            if (targetProject) {
+                const res = await fetch(`${API_BASE}?action=open_task&project=${encodeURIComponent(targetProject)}&task=${encodeURIComponent(taskId)}`);
                 const data = await res.json();
                 if (data.success) {
                     return;
@@ -556,7 +1052,7 @@ export function initPanelInject() {
     };
 
     window.leviosaStartTaskInNewChat = function(taskId) {
-        const currentProject = getCurrentProjectName() || 'Unknown';
+        const targetProject = activeViewProject || getCurrentProjectName() || 'Unknown';
         const task = window.leviosaTasksCache?.find(t => t.id === taskId);
         const title = task?.title || taskId;
         const body = task?.body?.trim() || '';
@@ -573,7 +1069,7 @@ export function initPanelInject() {
         }
 
         // 3. 构建语义化、强规范的启动 Prompt
-        let promptText = `请开始执行项目 [${currentProject}] 的任务 [${taskId}]：\n- 任务标题：${title}\n`;
+        let promptText = `请开始执行项目 [${targetProject}] 的任务 [${taskId}]：\n- 任务标题：${title}\n`;
         if (body) {
             promptText += `\n【任务详情与背景】：\n${body}\n`;
         }
@@ -609,26 +1105,30 @@ export function initPanelInject() {
 
     async function fetchAndRenderData() {
         const content = document.getElementById('leviosa-pm-content');
-        const currentProject = getCurrentProjectName();
+        if (!content) return;
+        const { boardNode } = ensurePanelStructure(content);
+        const targetProject = activeViewProject || getCurrentProjectName();
 
-        if (!currentProject) {
-            content.innerHTML = `<div class="text-yellow-500 p-4 text-sm text-center mt-10">未检测到当前选中的项目上下文。</div>`;
+        if (!targetProject) {
+            boardNode.innerHTML = `<div class="text-yellow-500 p-4 text-sm text-center mt-10">未检测到当前选中的项目上下文，请在上方选择要预览的项目。</div>`;
             return;
         }
 
+        const reqSeq = ++tasksFetchSeq;
         try {
-            content.innerHTML = `<div class="flex items-center justify-center h-full text-muted-foreground text-sm">正在拉取...</div>`;
+            boardNode.innerHTML = `<div class="flex items-center justify-center h-full text-muted-foreground text-sm">正在拉取...</div>`;
 
-            const tasksRes = await fetch(`${API_BASE}?action=get_tasks&project=${encodeURIComponent(currentProject)}`);
+            const tasksRes = await fetch(`${API_BASE}?action=get_tasks&project=${encodeURIComponent(targetProject)}`);
             const tasksData = await tasksRes.json();
+            if (reqSeq !== tasksFetchSeq) return;
 
             if (tasksData.success) {
-                renderKanban(tasksData.tasks, content, tasksData.path, currentProject);
+                renderKanban(tasksData.tasks, boardNode, tasksData.path, targetProject);
             }
         } catch (err) {}
     }
 
-    function renderKanban(tasks, contentNode, tasksPath, projectName) {
+    function renderKanban(tasks, boardNode, tasksPath, projectName) {
         window.leviosaTasksCache = tasks;
         const currentConvoUuid = getCurrentConversationUuid();
         const isCurrentSessionTask = (t) => Boolean(currentConvoUuid && t.session && t.session.toLowerCase() === currentConvoUuid);
@@ -830,7 +1330,7 @@ export function initPanelInject() {
             }
         }
 
-        const projectKey = projectName || getCurrentProjectName() || '__default__';
+        const projectKey = projectName || activeViewProject || getCurrentProjectName() || '__default__';
         const isCompletedArchivedExpanded = expandedCompletedArchivedProjects.has(projectKey);
 
         const visibleCompletedHtml = visibleCompleted.length > 0
@@ -854,8 +1354,8 @@ export function initPanelInject() {
             </div>`;
         }
 
-        contentNode.innerHTML = `
-            <div class="h-full overflow-y-auto px-4 pb-6 w-full max-w-7xl mx-auto pt-2">
+        boardNode.innerHTML = `
+            <div class="h-full overflow-y-auto px-4 pb-6 w-full max-w-7xl mx-auto pt-1">
                 ${emptyTasksWarning}
                 <div class="grid grid-cols-3 gap-6 h-full">
                     <!-- Backlog 栏 (高度磨砂，与完成栏一致) -->
@@ -891,7 +1391,7 @@ export function initPanelInject() {
             </div>
         `;
 
-        const completedArchivedToggle = contentNode.querySelector('[data-leviosa-toggle-completed-archived]');
+        const completedArchivedToggle = boardNode.querySelector('[data-leviosa-toggle-completed-archived]');
         if (completedArchivedToggle) {
             completedArchivedToggle.addEventListener('click', (e) => {
                 e.stopPropagation();
@@ -903,7 +1403,7 @@ export function initPanelInject() {
                     expandedCompletedArchivedProjects.add(projectKey);
                     isNowExpanded = true;
                 }
-                const listEl = contentNode.querySelector('#leviosa-completed-archived-list');
+                const listEl = boardNode.querySelector('#leviosa-completed-archived-list');
                 if (listEl) {
                     listEl.classList.toggle('hidden', !isNowExpanded);
                 }

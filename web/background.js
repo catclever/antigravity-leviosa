@@ -690,7 +690,56 @@ export function initBackground() {
         requestAnimationFrame(updateSettingsWindowSlice);
     }
 
-    // 监听 DOM 树挂载与卸载，实现纯粹的生命周期同步（rAF 节流）
+    /*
+     * [Bug Fix Document - Task idle_raf_polling_throttle_127]
+     * 1. Problem: settingsObserver scheduled rAF DOM queries on every mutation (including text
+     *    streaming and self-injected #leviosa-* updates), and newTabObserver ran selector matching
+     *    on self-injected #leviosa-* subtrees.
+     * 2. Method: Added fast-skip guards for non-Element (nodeType !== 1) and #leviosa-* nodes in
+     *    both persistent observers while preserving immediate sync whenever the settings dialog
+     *    itself is open/changing or a host side-panel-new-tab-view mounts.
+     * 3. Caveat: Never disconnect these observers and never alter CSS rules, frosted-glass layers,
+     *    settings viewport slice math, or the side-panel-new-tab-view resize trigger
+     *    (per split_pane_transition_fixed_bg_clipping.md & settings-modal-viewport-slice.md).
+     */
+    const isSelfLeviosaNode = (node) => {
+        if (!node || node.nodeType !== 1) return false;
+        if (typeof node.id === 'string' && node.id.startsWith('leviosa-')) return true;
+        if (typeof node.closest === 'function' && node.closest('[id^="leviosa-"]')) return true;
+        return false;
+    };
+
+    const isInsideSettingsDialog = (node) => {
+        if (!node || node.nodeType !== 1) return false;
+        if (node.classList && node.classList.contains('leviosa-settings-dialog-card')) return true;
+        if (typeof node.closest === 'function' && node.closest('.leviosa-settings-dialog-card')) return true;
+        return false;
+    };
+
+    const hasRelevantSettingsMutation = (records) => {
+        if (!Array.isArray(records) || records.length === 0) return false;
+        for (const m of records) {
+            if (m.target && isSelfLeviosaNode(m.target)) continue;
+            if (m.target && isInsideSettingsDialog(m.target)) return true;
+            const added = m.addedNodes;
+            if (added) {
+                for (let i = 0; i < added.length; i++) {
+                    const n = added[i];
+                    if (n && n.nodeType === 1 && !isSelfLeviosaNode(n)) return true;
+                }
+            }
+            const removed = m.removedNodes;
+            if (removed) {
+                for (let i = 0; i < removed.length; i++) {
+                    const n = removed[i];
+                    if (n && n.nodeType === 1 && !isSelfLeviosaNode(n)) return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // 监听 DOM 树挂载与卸载，实现纯粹的生命周期同步（rAF 节流 + 忽略非元素与自身节点）
     let settingsRafId = null;
     const scheduleSettingsSync = () => {
         if (settingsRafId) return;
@@ -699,7 +748,8 @@ export function initBackground() {
             syncSettingsBackground();
         });
     };
-    const settingsObserver = new MutationObserver(() => {
+    const settingsObserver = new MutationObserver((records) => {
+        if (!hasRelevantSettingsMutation(records)) return;
         scheduleSettingsSync();
     });
     settingsObserver.observe(document.body || document.documentElement, {
@@ -713,7 +763,9 @@ export function initBackground() {
         let matched = false;
         for (const m of mutations) {
             for (const n of m.addedNodes) {
-                if (n.nodeType === 1 && (n.matches?.('[data-testid="side-panel-new-tab-view"]') || n.querySelector?.('[data-testid="side-panel-new-tab-view"]'))) {
+                if (!n || n.nodeType !== 1) continue;
+                if (typeof n.id === 'string' && n.id.startsWith('leviosa-')) continue;
+                if (n.matches?.('[data-testid="side-panel-new-tab-view"]') || n.querySelector?.('[data-testid="side-panel-new-tab-view"]')) {
                     matched = true;
                     break;
                 }

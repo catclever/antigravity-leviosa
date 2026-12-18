@@ -24,6 +24,38 @@ let searchCollapsedMoreProjects = new Set(); // 搜索态下超过 5 条默认�
 let searchCollapsedArchivedProjects = new Set(); // 搜索态下匹配到的归档抽屉默认展开，用户手动折叠时记入此集合
 let lastHistoryData = null;
 let layoutRafId = null;
+let boundsResizeObserver = null;
+let observedDragBar = null;
+let observedSidebar = null;
+
+function isSelfLeviosaNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (typeof node.id === 'string' && node.id.startsWith('leviosa-')) return true;
+    if (typeof node.closest === 'function' && node.closest('[id^="leviosa-"]')) return true;
+    return false;
+}
+
+function hasRelevantHostMutation(records) {
+    if (!Array.isArray(records) || records.length === 0) return false;
+    for (const m of records) {
+        if (m.target && isSelfLeviosaNode(m.target)) continue;
+        const added = m.addedNodes;
+        if (added) {
+            for (let i = 0; i < added.length; i++) {
+                const n = added[i];
+                if (n && n.nodeType === 1 && !isSelfLeviosaNode(n)) return true;
+            }
+        }
+        const removed = m.removedNodes;
+        if (removed) {
+            for (let i = 0; i < removed.length; i++) {
+                const n = removed[i];
+                if (n && n.nodeType === 1 && !isSelfLeviosaNode(n)) return true;
+            }
+        }
+    }
+    return false;
+}
 
 // 项目真实主题色缓存 (仅保存来自 TaiChi / .vscode / Peacock 的真实主题色)
 const PROJECT_COLOR_CACHE = new Map();
@@ -56,7 +88,7 @@ export function initHistoryView() {
     // 1. 初始化中央主视图容器 (Singleton on document.body)
     ensureHistoryContainer();
 
-    // 2. 持续监听 DOM 变化以注入侧边栏入口按钮 (遵循 dom-manipulation.md 规范，rAF 节流)
+    // 2. 持续监听 DOM 变化以注入侧边栏入口按钮 (遵循 dom-manipulation.md 规范，rAF 节流 + 忽略非元素/自身节点)
     let rafId = null;
     const scheduleInject = () => {
         if (rafId) return;
@@ -65,8 +97,12 @@ export function initHistoryView() {
             injectSidebarButton();
         });
     };
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver((records) => {
+        if (!hasRelevantHostMutation(records)) return;
         scheduleInject();
+        if (isOpen) {
+            scheduleBoundsUpdate();
+        }
     });
     observer.observe(document.body, { childList: true, subtree: true });
 
@@ -625,6 +661,46 @@ function ensureHistoryContainer() {
     }
 }
 
+/*
+ * [Bug Fix Document - Task idle_raf_polling_throttle_127]
+ * 1. Problem: Previously, opening History View ran an unconditional recursive
+ *    requestAnimationFrame(layoutLoop) at 60-120 FPS, calling getBoundingClientRect() twice and
+ *    unconditionally overwriting historyContainer.style.{top,left,width,height} on every frame.
+ * 2. Method: Replaced the infinite rAF loop with a single-shot coalesced scheduleBoundsUpdate()
+ *    triggered by ResizeObserver (observing document.body + detected sidebar + dragBar) and
+ *    window resize, made inline style writes strictly idempotent, and cleanly disconnect the
+ *    ResizeObserver + resize listener whenever History View closes.
+ * 3. Caveat: Keep the top-level sidebar-injection MutationObserver persistent across SPA routes
+ *    (never disconnect it); only boundsResizeObserver disconnects on close.
+ */
+function setStyleIfChanged(el, prop, value) {
+    if (el && el.style && el.style[prop] !== value) {
+        el.style[prop] = value;
+    }
+}
+
+function syncBoundsResizeTargets(dragBar, sidebar) {
+    if (!boundsResizeObserver) return;
+    if (dragBar !== observedDragBar) {
+        if (observedDragBar) {
+            try { boundsResizeObserver.unobserve(observedDragBar); } catch (e) {}
+        }
+        observedDragBar = dragBar || null;
+        if (observedDragBar) {
+            try { boundsResizeObserver.observe(observedDragBar); } catch (e) {}
+        }
+    }
+    if (sidebar !== observedSidebar) {
+        if (observedSidebar) {
+            try { boundsResizeObserver.unobserve(observedSidebar); } catch (e) {}
+        }
+        observedSidebar = sidebar || null;
+        if (observedSidebar) {
+            try { boundsResizeObserver.observe(observedSidebar); } catch (e) {}
+        }
+    }
+}
+
 /**
  * 动态自适应中央内容区物理边界
  * 严禁依赖 .sticky.top-0（防止被滚动的消息条带偏）
@@ -652,19 +728,55 @@ function updateBounds() {
         }
     }
 
+    syncBoundsResizeTargets(dragBar, sidebar);
+
     const width = Math.max(200, window.innerWidth - left);
     const height = Math.max(200, window.innerHeight - top);
 
-    historyContainer.style.top = `${top}px`;
-    historyContainer.style.left = `${left}px`;
-    historyContainer.style.width = `${width}px`;
-    historyContainer.style.height = `${height}px`;
+    setStyleIfChanged(historyContainer, 'top', `${top}px`);
+    setStyleIfChanged(historyContainer, 'left', `${left}px`);
+    setStyleIfChanged(historyContainer, 'width', `${width}px`);
+    setStyleIfChanged(historyContainer, 'height', `${height}px`);
 }
 
-function layoutLoop() {
+function scheduleBoundsUpdate() {
     if (!isOpen) return;
-    updateBounds();
-    layoutRafId = requestAnimationFrame(layoutLoop);
+    if (layoutRafId) return;
+    layoutRafId = requestAnimationFrame(() => {
+        layoutRafId = null;
+        if (!isOpen) return;
+        updateBounds();
+    });
+}
+
+function detachBoundsObservers() {
+    window.removeEventListener('resize', scheduleBoundsUpdate);
+    if (boundsResizeObserver) {
+        try { boundsResizeObserver.disconnect(); } catch (e) {}
+        boundsResizeObserver = null;
+    }
+    observedDragBar = null;
+    observedSidebar = null;
+    if (layoutRafId) {
+        cancelAnimationFrame(layoutRafId);
+        layoutRafId = null;
+    }
+}
+
+function attachBoundsObservers() {
+    detachBoundsObservers();
+    window.addEventListener('resize', scheduleBoundsUpdate);
+    if (typeof ResizeObserver === 'function') {
+        boundsResizeObserver = new ResizeObserver(() => {
+            scheduleBoundsUpdate();
+        });
+        if (document.body) {
+            try { boundsResizeObserver.observe(document.body); } catch (e) {}
+        }
+        const dragBar = document.querySelector('div.shrink-0[style*="app-region: drag"], [style*="app-region: drag"]');
+        const sidebar = document.querySelector('nav, aside, [data-testid="sidebar"], .bg-sidebar');
+        syncBoundsResizeTargets(dragBar, sidebar);
+    }
 }
 
 /**
@@ -682,7 +794,7 @@ export function toggleHistoryView(forceState = null) {
             customBtn.classList.remove('bg-transparent', 'text-secondary-foreground');
             customBtn.classList.add('bg-sidebar-secondary', 'text-foreground', 'font-medium');
         }
-        layoutLoop();
+        attachBoundsObservers();
         fetchAndRenderHistory();
 
         // 异步静默触发后台空白孤岛草稿清理（非阻塞，解耦渲染展示）
@@ -693,7 +805,7 @@ export function toggleHistoryView(forceState = null) {
             customBtn.classList.remove('bg-sidebar-secondary', 'text-foreground', 'font-medium');
             customBtn.classList.add('bg-transparent', 'text-secondary-foreground');
         }
-        if (layoutRafId) cancelAnimationFrame(layoutRafId);
+        detachBoundsObservers();
     }
 }
 

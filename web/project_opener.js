@@ -919,6 +919,67 @@ export function initProjectOpener() {
         maintainSelectorButton(projectState);
     };
 
+    /*
+     * [Bug Fix Document - Task idle_raf_polling_throttle_127]
+     * 1. Problem: project_opener ran an unconditional 1500ms setInterval even when unfocused or
+     *    occluded (Electron disables CalculateNativeWinOcclusion on macOS), and its body
+     *    MutationObserver scheduled rAF checks on every text/self-injected mutation.
+     * 2. Method: Added fast-skip filtering in the persistent MutationObserver (ignoring non-Element
+     *    nodes and #leviosa-* / #ag-project-opener-* self-injected elements, plus self-added opener
+     *    button nodes), replaced the 1500ms interval with a focus/visibility-aware 5000ms safety
+     *    timer that pauses completely when unfocused/hidden, and added popstate/focus/visibilitychange
+     *    listeners for immediate re-sync.
+     * 3. Caveat: Never disconnect the MutationObserver so React SPA container recreation always
+     *    re-injects the opener button immediately.
+     */
+    const isSelfStrictNode = (node) => {
+        if (!node || node.nodeType !== 1) return false;
+        const id = typeof node.id === 'string' ? node.id : '';
+        if (id.startsWith('leviosa-') || id.startsWith('ag-project-opener-')) return true;
+        if (typeof node.closest === 'function' && node.closest('[id^="leviosa-"], [id^="ag-project-opener-"]')) {
+            return true;
+        }
+        return false;
+    };
+
+    const isSelfOpenerControl = (node) => {
+        if (!node || node.nodeType !== 1) return false;
+        const id = typeof node.id === 'string' ? node.id : '';
+        if (id === 'ag-app-selector-btn' || id === 'ag-standalone-open-in-group' || id === 'ag-app-action-btn') {
+            return true;
+        }
+        if (typeof node.closest === 'function' && node.closest('#ag-standalone-open-in-group')) {
+            return true;
+        }
+        return false;
+    };
+
+    const hasRelevantHostMutation = (records) => {
+        if (!Array.isArray(records) || records.length === 0) return false;
+        for (const m of records) {
+            if (m.target && (isSelfStrictNode(m.target) || isSelfOpenerControl(m.target))) continue;
+            const added = m.addedNodes;
+            if (added) {
+                for (let i = 0; i < added.length; i++) {
+                    const n = added[i];
+                    if (n && n.nodeType === 1 && !isSelfStrictNode(n) && !isSelfOpenerControl(n)) {
+                        return true;
+                    }
+                }
+            }
+            const removed = m.removedNodes;
+            if (removed) {
+                for (let i = 0; i < removed.length; i++) {
+                    const n = removed[i];
+                    if (n && n.nodeType === 1 && !isSelfStrictNode(n)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
     let rafId = null;
     const scheduleCheck = () => {
         if (rafId) return;
@@ -928,9 +989,50 @@ export function initProjectOpener() {
         });
     };
 
-    const observer = new MutationObserver(scheduleCheck);
+    const observer = new MutationObserver((records) => {
+        if (!hasRelevantHostMutation(records)) return;
+        scheduleCheck();
+    });
     observer.observe(document.body, { childList: true, subtree: true });
 
+    const isWindowActive = () => {
+        if (typeof document === 'undefined') return false;
+        return !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
+    };
+
+    let safetyIntervalId = null;
+    const pauseSafetyTimer = () => {
+        if (safetyIntervalId !== null) {
+            clearInterval(safetyIntervalId);
+            safetyIntervalId = null;
+        }
+    };
+    const startSafetyTimer = () => {
+        if (safetyIntervalId !== null) return;
+        safetyIntervalId = setInterval(() => {
+            if (!isWindowActive()) {
+                pauseSafetyTimer();
+                return;
+            }
+            checkAndInject();
+        }, 5000);
+    };
+    const syncActivityState = (triggerImmediateCheck = false) => {
+        if (isWindowActive()) {
+            startSafetyTimer();
+            if (triggerImmediateCheck) {
+                scheduleCheck();
+            }
+        } else {
+            pauseSafetyTimer();
+        }
+    };
+
+    window.addEventListener('focus', () => syncActivityState(true));
+    window.addEventListener('blur', () => pauseSafetyTimer());
+    document.addEventListener('visibilitychange', () => syncActivityState(true));
+    window.addEventListener('popstate', () => scheduleCheck());
+
     checkAndInject();
-    setInterval(checkAndInject, 1500);
+    syncActivityState(false);
 }

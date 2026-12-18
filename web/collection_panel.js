@@ -379,6 +379,17 @@ export function syncSidebarRowsVisibility() {
     updateCollectionButtonBadge();
 }
 
+/**
+ * BUGFIX (Task #126 — Idle MutationObserver Perpetual Loop):
+ * 1. Problem Fixed: Unconditionally assigning `badge.textContent`, `badge.style.display`,
+ *    `btn.setAttribute(...)`, and `btn.classList.toggle(...)` on every rAF sync removed and
+ *    re-inserted the badge's child Text node even when the count had not changed, firing a
+ *    `childList` mutation on `document.body` every frame and keeping all observers spinning.
+ * 2. Resolution Method: Guard every DOM property, style, attribute, and classList write with
+ *    a strict equality check against the current live value so unchanged runs perform 0 DOM writes.
+ * 3. Caveats: Any future badge/button DOM writes added to this function or `scheduleDomSync()`
+ *    MUST maintain strict idempotency checks to avoid re-introducing cross-script observer loops.
+ */
 export function updateCollectionButtonBadge() {
     if (typeof document === 'undefined') return;
     const badge = document.getElementById('leviosa-collection-badge');
@@ -386,14 +397,27 @@ export function updateCollectionButtonBadge() {
     const count = favoritesSet.size;
 
     if (badge) {
-        badge.textContent = count > 99 ? '99+' : String(count);
-        badge.style.display = count > 0 ? 'inline-flex' : 'none';
+        const nextText = count > 99 ? '99+' : String(count);
+        if (badge.textContent !== nextText) {
+            badge.textContent = nextText;
+        }
+        const nextDisplay = count > 0 ? 'inline-flex' : 'none';
+        if (badge.style.display !== nextDisplay) {
+            badge.style.display = nextDisplay;
+        }
     }
     if (btn) {
         const label = count > 0 ? `对话收藏夹 (${count})` : '对话收藏夹';
-        btn.setAttribute('aria-label', label);
-        btn.setAttribute('title', label);
-        btn.classList.toggle('text-amber-400', isPanelOpen);
+        if (btn.getAttribute('aria-label') !== label) {
+            btn.setAttribute('aria-label', label);
+        }
+        if (btn.getAttribute('title') !== label) {
+            btn.setAttribute('title', label);
+        }
+        const wantActive = Boolean(isPanelOpen);
+        if (btn.classList.contains('text-amber-400') !== wantActive) {
+            btn.classList.toggle('text-amber-400', wantActive);
+        }
     }
 }
 
@@ -944,15 +968,7 @@ export function activateConversationFromPanel(rawUuid) {
     syncSidebarRowsVisibility();
 }
 
-function ensureStyles() {
-    if (typeof document === 'undefined') return;
-    let styleEl = document.getElementById(STYLE_ID);
-    if (!styleEl) {
-        styleEl = document.createElement('style');
-        styleEl.id = STYLE_ID;
-        (document.head || document.documentElement).appendChild(styleEl);
-    }
-    styleEl.textContent = `
+const COLLECTION_PANEL_CSS = `
         [data-testid="conversation-row-sidebar"][data-leviosa-collected="true"]:not([data-selected="true"]):not([data-leviosa-collection-active="true"]) {
             display: none !important;
         }
@@ -1335,6 +1351,38 @@ function ensureStyles() {
             gap: 6px;
         }
     `;
+
+/**
+ * BUGFIX (Task #126 — Style Cache Preservation):
+ * 1. Problem Fixed: Unconditionally rewriting `styleEl.textContent` invalidated the document
+ *    CSS stylesheet cache whenever `ensureStyles()` was re-invoked (e.g. toggling the panel).
+ * 2. Resolution Method: Hoist stylesheet text into `COLLECTION_PANEL_CSS` and apply it once,
+ *    skipping subsequent writes when `dataset.leviosaCssApplied === '1'` or text already matches.
+ * 3. Caveats: If the `<style>` tag is removed during SPA navigation, a fresh tag is recreated
+ *    and styled once automatically.
+ */
+function ensureStyles() {
+    if (typeof document === 'undefined') return;
+    let styleEl = document.getElementById(STYLE_ID);
+    if (!styleEl) {
+        styleEl = document.createElement('style');
+        styleEl.id = STYLE_ID;
+        styleEl.textContent = COLLECTION_PANEL_CSS;
+        if (styleEl.dataset) {
+            styleEl.dataset.leviosaCssApplied = '1';
+        }
+        (document.head || document.documentElement).appendChild(styleEl);
+        return;
+    }
+    if (styleEl.dataset?.leviosaCssApplied === '1') {
+        return;
+    }
+    if (styleEl.textContent !== COLLECTION_PANEL_CSS) {
+        styleEl.textContent = COLLECTION_PANEL_CSS;
+    }
+    if (styleEl.dataset) {
+        styleEl.dataset.leviosaCssApplied = '1';
+    }
 }
 
 function ensurePanelElement() {
@@ -1500,6 +1548,15 @@ function getDisplayItems() {
     }));
 }
 
+/**
+ * BUGFIX (Task #126 — Open-Panel Idempotent Header Sync):
+ * 1. Problem Fixed: `renderPanelHeaderActions()` runs on every `scheduleDomSync()` tick while
+ *    the panel is open and previously overwrote `textContent`, `disabled`, and `title`
+ *    unconditionally, generating self-triggered `childList` Text-node mutations inside the panel.
+ * 2. Resolution Method: Compare current DOM state before every `textContent`, `disabled`, and
+ *    `title` assignment so identical ticks produce zero DOM mutations.
+ * 3. Caveats: Keep any newly added header action badges/buttons guarded with equality checks.
+ */
 function renderPanelHeaderActions() {
     if (!panelEl) return;
     const countPill = panelEl.querySelector('#lcp-count-pill');
@@ -1507,31 +1564,52 @@ function renderPanelHeaderActions() {
     const importPinnedBtn = panelEl.querySelector('#lcp-import-pinned-btn');
 
     if (countPill) {
-        countPill.textContent = String(favoritesSet.size);
+        const nextCountText = String(favoritesSet.size);
+        if (countPill.textContent !== nextCountText) {
+            countPill.textContent = nextCountText;
+        }
     }
 
     if (collectCurrentBtn) {
         const currentUuid = getCurrentUrlUuid();
+        let nextDisabled = false;
+        let nextText = '+ 收藏当前';
+        let nextTitle = '';
         if (!currentUuid) {
-            collectCurrentBtn.disabled = true;
-            collectCurrentBtn.textContent = '+ 收藏当前';
-            collectCurrentBtn.title = '当前不在具体会话页面';
+            nextDisabled = true;
+            nextText = '+ 收藏当前';
+            nextTitle = '当前不在具体会话页面';
         } else if (favoritesSet.has(currentUuid)) {
-            collectCurrentBtn.disabled = true;
-            collectCurrentBtn.textContent = '✓ 已收藏当前';
-            collectCurrentBtn.title = '当前会话已在收藏夹中';
+            nextDisabled = true;
+            nextText = '✓ 已收藏当前';
+            nextTitle = '当前会话已在收藏夹中';
         } else {
-            collectCurrentBtn.disabled = false;
-            collectCurrentBtn.textContent = '+ 收藏当前';
-            collectCurrentBtn.title = `收藏当前会话 (${currentUuid.slice(0, 8)})`;
+            nextDisabled = false;
+            nextText = '+ 收藏当前';
+            nextTitle = `收藏当前会话 (${currentUuid.slice(0, 8)})`;
+        }
+        if (Boolean(collectCurrentBtn.disabled) !== nextDisabled) {
+            collectCurrentBtn.disabled = nextDisabled;
+        }
+        if (collectCurrentBtn.textContent !== nextText) {
+            collectCurrentBtn.textContent = nextText;
+        }
+        if (collectCurrentBtn.title !== nextTitle) {
+            collectCurrentBtn.title = nextTitle;
         }
     }
 
     if (importPinnedBtn) {
         const uncollectedPinned = collectUncollectedPinnedRows();
         const n = uncollectedPinned.length;
-        importPinnedBtn.textContent = `导入已 Pin (${n})`;
-        importPinnedBtn.disabled = n === 0;
+        const nextImportText = `导入已 Pin (${n})`;
+        const nextImportDisabled = n === 0;
+        if (importPinnedBtn.textContent !== nextImportText) {
+            importPinnedBtn.textContent = nextImportText;
+        }
+        if (Boolean(importPinnedBtn.disabled) !== nextImportDisabled) {
+            importPinnedBtn.disabled = nextImportDisabled;
+        }
     }
 }
 
@@ -1541,7 +1619,9 @@ function applyProjectDotColor(projectName) {
     if (cached !== undefined) {
         if (cached) {
             panelEl.querySelectorAll(`[data-lcp-dot-project="${CSS.escape ? CSS.escape(projectName) : projectName}"]`).forEach(dot => {
-                dot.style.backgroundColor = cached;
+                if (dot.style.backgroundColor !== cached) {
+                    dot.style.backgroundColor = cached;
+                }
             });
         }
         return;
@@ -1553,7 +1633,7 @@ function applyProjectDotColor(projectName) {
         if (!color || !panelEl || !isPanelOpen) return;
         const dots = panelEl.querySelectorAll('[data-lcp-dot-project]');
         for (const dot of dots) {
-            if (dot.getAttribute('data-lcp-dot-project') === projectName) {
+            if (dot.getAttribute('data-lcp-dot-project') === projectName && dot.style.backgroundColor !== color) {
                 dot.style.backgroundColor = color;
             }
         }
@@ -2021,7 +2101,65 @@ export function initCollectionPanel() {
         });
     };
 
-    const observer = new MutationObserver(() => {
+    /**
+     * BUGFIX (Task #126 — Persistent Observer Self-Mutation Filter):
+     * 1. Problem Fixed: The persistent `MutationObserver` scheduled `scheduleDomSync()` on every
+     *    DOM mutation under `document.body`, including mutations strictly inside our own collection
+     *    button/badge/panel and unrelated text-node updates inside `#leviosa-*` widgets.
+     * 2. Resolution Method: Inspect incoming `MutationRecord`s while keeping the observer
+     *    permanently attached (never calling `disconnect()`). Skip `scheduleDomSync()` when every
+     *    record targets our own collection UI (`#leviosa-collection-badge`, `#leviosa-collection-button`,
+     *    `#leviosa-collection-panel`) or is a text-only mutation inside any `#leviosa-*` element.
+     * 3. Caveats: Mutations on parents outside our UI (e.g. React inserting `#leviosa-collection-button`
+     *    or sidebar rows / context menus) still pass through so badge hydration and menu injection work.
+     */
+    const OWN_COLLECTION_UI_SELECTOR = `#leviosa-collection-badge, #leviosa-collection-button, #${PANEL_ID}`;
+    const isInsideOwnCollectionUi = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        const id = el.id || '';
+        if (id === 'leviosa-collection-badge' || id === 'leviosa-collection-button' || id === PANEL_ID) {
+            return true;
+        }
+        return typeof el.closest === 'function' && Boolean(el.closest(OWN_COLLECTION_UI_SELECTOR));
+    };
+    const isInsideLeviosaElement = (el) => {
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+            if (typeof cur.id === 'string' && cur.id.startsWith('leviosa-')) {
+                return true;
+            }
+            cur = cur.parentElement;
+        }
+        return false;
+    };
+    const isCollectionRecordIgnorable = (record) => {
+        if (!record) return true;
+        const target = record.target;
+        const targetEl = target && target.nodeType === 1 ? target : (target && target.parentElement) || null;
+        if (isInsideOwnCollectionUi(targetEl)) {
+            return true;
+        }
+        if (isInsideLeviosaElement(targetEl)) {
+            if (record.type === 'characterData') {
+                return true;
+            }
+            if (record.type === 'childList') {
+                const added = record.addedNodes ? Array.from(record.addedNodes) : [];
+                const removed = record.removedNodes ? Array.from(record.removedNodes) : [];
+                const hasElementNode = added.some((n) => n && n.nodeType === 1)
+                    || removed.some((n) => n && n.nodeType === 1);
+                if (!hasElementNode) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    const observer = new MutationObserver((records) => {
+        if (Array.isArray(records) && records.length > 0 && records.every(isCollectionRecordIgnorable)) {
+            return;
+        }
         scheduleDomSync();
     });
     observer.observe(document.body, {
