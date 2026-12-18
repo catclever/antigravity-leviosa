@@ -1918,7 +1918,7 @@ function renderPanelBody() {
         htmlParts.push(`
             <div id="lcp-hidden-divider" class="lcp-hidden-divider" data-lcp-toggle-hidden-drawer="true" role="button" tabindex="0" aria-expanded="${showHidden ? 'true' : 'false'}">
                 <div class="lcp-hidden-line"></div>
-                <span class="lcp-hidden-label">hidden</span>
+                <span class="lcp-hidden-label">Hidden (${hiddenFiltered.length})</span>
                 <div class="lcp-hidden-line"></div>
             </div>
         `);
