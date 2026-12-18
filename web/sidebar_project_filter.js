@@ -12,6 +12,7 @@ import {
     normalizeUuid,
     getCollectedIdsSet,
     collectConversation,
+    uncollectConversation,
     encodePayloadB64Url,
 } from './collection_panel.js';
 import { extractActiveProjectName } from './project_opener.js';
@@ -37,6 +38,7 @@ const DROPDOWN_ID = 'leviosa-sidebar-project-dropdown';
 const FILTERED_LIST_ID = 'leviosa-sidebar-filtered-list';
 const EMBEDDED_LIST_ID = 'leviosa-sidebar-embedded-list';
 const HIDDEN_PROJ_LAYER_ID = 'leviosa-hidden-proj-layer';
+const ROW_MENU_ID = 'leviosa-spf-row-menu';
 
 const ADD_PROJECT_BTN_SELECTOR = '[data-testid="sidebar-add-project-button"]';
 const SECTION_HEADER_SELECTOR = '[class*="group/section-header"]';
@@ -87,7 +89,12 @@ const PROJECT_COLOR_CACHE = new Map();
 const IN_FLIGHT_COLOR_PROJECTS = new Set();
 const measuredExpandedBlockHeights = new Map();
 const boundScrollContainers = new WeakSet();
+const boundMenuDocs = new WeakSet();
 let cachedLayoutMetrics = null;
+let activeRowMenuConvoId = null;
+let activeRowMenuAnchorBtn = null;
+let activeRowMenuRowEl = null;
+let activeRowMenuEl = null;
 
 function escapeHtml(str) {
     if (str === undefined || str === null) return '';
@@ -1302,7 +1309,9 @@ const SIDEBAR_FILTER_CSS = `
         #${EMBEDDED_LIST_ID},
         #${EMBEDDED_LIST_ID} *,
         #${HIDDEN_PROJ_LAYER_ID},
-        #${HIDDEN_PROJ_LAYER_ID} * {
+        #${HIDDEN_PROJ_LAYER_ID} *,
+        #${ROW_MENU_ID},
+        #${ROW_MENU_ID} * {
             -webkit-app-region: no-drag !important;
             app-region: no-drag !important;
         }
@@ -1568,7 +1577,8 @@ const SIDEBAR_FILTER_CSS = `
             transition: background-color 0.12s ease, color 0.12s ease;
         }
 
-        #${FILTERED_LIST_ID} .leviosa-sfl-row:hover {
+        #${FILTERED_LIST_ID} .leviosa-sfl-row:hover,
+        #${FILTERED_LIST_ID} .leviosa-sfl-row.is-menu-open {
             background: var(--sidebar-secondary, rgba(255, 255, 255, 0.07));
         }
 
@@ -1643,22 +1653,23 @@ const SIDEBAR_FILTER_CSS = `
         }
 
         #${FILTERED_LIST_ID} .leviosa-sfl-row:hover .leviosa-sfl-action,
-        #${HIDDEN_PROJ_LAYER_ID} .leviosa-emb-native-row:hover .leviosa-sfl-action {
+        #${FILTERED_LIST_ID} .leviosa-sfl-row.is-menu-open .leviosa-sfl-action,
+        #${FILTERED_LIST_ID} .leviosa-sfl-row[data-leviosa-menu-open="true"] .leviosa-sfl-action,
+        #${HIDDEN_PROJ_LAYER_ID} .leviosa-emb-native-row:hover .leviosa-sfl-action,
+        #${HIDDEN_PROJ_LAYER_ID} .leviosa-emb-native-row.is-menu-open .leviosa-sfl-action,
+        #${HIDDEN_PROJ_LAYER_ID} .leviosa-emb-native-row[data-leviosa-menu-open="true"] .leviosa-sfl-action {
             display: inline-flex;
         }
 
-        #${FILTERED_LIST_ID} .leviosa-sfl-collect:hover,
-        #${HIDDEN_PROJ_LAYER_ID} .leviosa-sfl-collect:hover {
-            background: rgba(245, 158, 11, 0.22);
-            border-color: rgba(245, 158, 11, 0.45);
-            color: rgb(253, 224, 71);
-        }
-
-        #${FILTERED_LIST_ID} .leviosa-sfl-archive:hover,
-        #${HIDDEN_PROJ_LAYER_ID} .leviosa-sfl-archive:hover {
-            background: rgba(96, 165, 250, 0.2);
-            border-color: rgba(96, 165, 250, 0.45);
-            color: rgb(147, 197, 253);
+        #${FILTERED_LIST_ID} .leviosa-sfl-kebab:hover,
+        #${FILTERED_LIST_ID} .leviosa-sfl-row.is-menu-open .leviosa-sfl-kebab,
+        #${FILTERED_LIST_ID} .leviosa-sfl-row[data-leviosa-menu-open="true"] .leviosa-sfl-kebab,
+        #${HIDDEN_PROJ_LAYER_ID} .leviosa-sfl-kebab:hover,
+        #${HIDDEN_PROJ_LAYER_ID} .leviosa-emb-native-row.is-menu-open .leviosa-sfl-kebab,
+        #${HIDDEN_PROJ_LAYER_ID} .leviosa-emb-native-row[data-leviosa-menu-open="true"] .leviosa-sfl-kebab {
+            background: rgba(255, 255, 255, 0.14);
+            border-color: rgba(255, 255, 255, 0.24);
+            color: #ffffff;
         }
 
         #${FILTERED_LIST_ID} .leviosa-sfl-empty {
@@ -1735,7 +1746,9 @@ const SIDEBAR_FILTER_CSS = `
         }
 
         #${HIDDEN_PROJ_LAYER_ID} .leviosa-emb-summary-row:hover,
-        #${HIDDEN_PROJ_LAYER_ID} .leviosa-emb-native-row:hover {
+        #${HIDDEN_PROJ_LAYER_ID} .leviosa-emb-native-row:hover,
+        #${HIDDEN_PROJ_LAYER_ID} .leviosa-emb-native-row.is-menu-open,
+        #${HIDDEN_PROJ_LAYER_ID} .leviosa-emb-native-row[data-leviosa-menu-open="true"] {
             background-color: var(--sidebar-muted, rgba(255, 255, 255, 0.06)) !important;
             background-image: none !important;
         }
@@ -1837,6 +1850,83 @@ const SIDEBAR_FILTER_CSS = `
             padding-left: 6px;
             border-left: 2px solid rgba(255, 255, 255, 0.16);
         }
+
+        #${ROW_MENU_ID} {
+            position: fixed;
+            z-index: 100000;
+            padding: 3px;
+            display: none;
+            flex-direction: row;
+            align-items: center;
+            gap: 3px;
+            border-radius: 8px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(24, 24, 27, 0.94);
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+            color: #e5e7eb;
+            font-family: inherit;
+            box-sizing: border-box;
+        }
+
+        #${ROW_MENU_ID} .leviosa-spf-menu-item {
+            width: 24px;
+            height: 24px;
+            box-sizing: border-box;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 0;
+            border-radius: 6px;
+            border: 1px solid transparent;
+            background: transparent;
+            color: rgba(229, 231, 235, 0.88);
+            cursor: pointer;
+            flex-shrink: 0;
+            transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+        }
+
+        #${ROW_MENU_ID} .leviosa-spf-menu-item:hover {
+            background: rgba(255, 255, 255, 0.10);
+            border-color: rgba(255, 255, 255, 0.14);
+            color: #ffffff;
+        }
+
+        #${ROW_MENU_ID} .leviosa-spf-menu-item.is-collected,
+        #${ROW_MENU_ID} .leviosa-spf-menu-item[data-leviosa-spf-menu-action="collect"]:hover {
+            color: rgb(253, 224, 71);
+        }
+
+        #${ROW_MENU_ID} .leviosa-spf-menu-item[data-leviosa-spf-menu-action="collect"]:hover {
+            background: rgba(245, 158, 11, 0.20);
+            border-color: rgba(245, 158, 11, 0.38);
+        }
+
+        #${ROW_MENU_ID} .leviosa-spf-menu-item[data-leviosa-spf-menu-action="archive"]:hover {
+            background: rgba(96, 165, 250, 0.20);
+            border-color: rgba(96, 165, 250, 0.38);
+            color: rgb(147, 197, 253);
+        }
+
+        #${ROW_MENU_ID} .leviosa-spf-menu-icon {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 13px;
+            height: 13px;
+            flex-shrink: 0;
+        }
+
+        #${ROW_MENU_ID} .leviosa-spf-menu-danger {
+            color: #f87171;
+        }
+
+        #${ROW_MENU_ID} .leviosa-spf-menu-danger:hover {
+            background: rgba(239, 68, 68, 0.20);
+            border-color: rgba(239, 68, 68, 0.38);
+            color: #fca5a5;
+        }
     `;
 
 function ensureStyles(doc = typeof document !== 'undefined' ? document : null) {
@@ -1930,6 +2020,14 @@ function buildBookmarkSvg() {
 
 function buildArchiveSvg() {
     return `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="5" rx="1"></rect><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"></path><path d="M10 12h4"></path></svg>`;
+}
+
+function buildKebabSvg() {
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="2"></circle><circle cx="12" cy="12" r="2"></circle><circle cx="12" cy="19" r="2"></circle></svg>`;
+}
+
+function buildTrashSvg() {
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path><line x1="10" y1="11" x2="10" y2="17"></line><line x1="14" y1="11" x2="14" y2="17"></line></svg>`;
 }
 
 function buildEyeSvg(isHidden) {
@@ -2381,7 +2479,7 @@ export function toggleDropdown(anchorBtn, doc = typeof document !== 'undefined' 
     fetchActiveConversations({ force: true }).catch(() => {});
 }
 
-function handleCollectConversation(convo) {
+export function handleCollectConversation(convo) {
     if (!convo || !convo.id) return null;
     const payload = {
         id: convo.id,
@@ -2394,9 +2492,22 @@ function handleCollectConversation(convo) {
     return collectConversation(payload);
 }
 
-async function handleArchiveConversation(convo, { fetchImpl = globalThis.fetch } = {}) {
-    if (!convo || !convo.id || typeof fetchImpl !== 'function') return null;
-    const normId = normalizeConvoId(convo.id);
+export function handleUncollectConversation(convo) {
+    if (!convo || (!convo.id && !convo.uuid)) return null;
+    const normId = normalizeConvoId(convo.id || convo.uuid);
+    if (!normId) return null;
+    if (typeof window !== 'undefined' && typeof window.leviosaCollectionPanelApi?.uncollectConversation === 'function') {
+        return window.leviosaCollectionPanelApi.uncollectConversation(normId);
+    }
+    return uncollectConversation(normId);
+}
+
+export async function handleArchiveConversation(
+    convo,
+    { fetchImpl = globalThis.fetch, doc = typeof document !== 'undefined' ? document : null } = {}
+) {
+    if (!convo || (!convo.id && !convo.uuid) || typeof fetchImpl !== 'function') return null;
+    const normId = normalizeConvoId(convo.id || convo.uuid);
     if (!normId) return null;
 
     const params = new URLSearchParams({
@@ -2423,11 +2534,381 @@ async function handleArchiveConversation(convo, { fetchImpl = globalThis.fetch }
                     })
                 );
             }
+            // Best-effort native Redux sync: trigger React's native archive button if currently mounted
+            if (doc && typeof doc.querySelectorAll === 'function') {
+                try {
+                    const nativeRows = doc.querySelectorAll('[data-testid="conversation-row-sidebar"]') || [];
+                    for (const nativeRow of nativeRows) {
+                        if (!nativeRow) continue;
+                        if (
+                            typeof nativeRow.closest === 'function' &&
+                            nativeRow.closest(`#${FILTERED_LIST_ID}, #${HIDDEN_PROJ_LAYER_ID}, #${EMBEDDED_LIST_ID}`)
+                        ) {
+                            continue;
+                        }
+                        let rowId = normalizeConvoId(nativeRow.getAttribute?.('data-cascade-id') || '');
+                        if (!rowId) {
+                            try {
+                                rowId = normalizeConvoId(extractCascadeIdFromRow(nativeRow) || '');
+                            } catch (_idErr) {}
+                        }
+                        if (rowId !== normId) continue;
+                        const nativeArchiveBtn = nativeRow.querySelector?.('[data-testid="conversation-archive-button"]');
+                        if (nativeArchiveBtn && typeof nativeArchiveBtn.click === 'function') {
+                            nativeArchiveBtn.click();
+                        }
+                        break;
+                    }
+                } catch (_syncErr) {}
+            }
         }
         return data;
     } catch (_err) {
         return null;
     }
+}
+
+export async function handleDeleteConversation(
+    convo,
+    { fetchImpl = globalThis.fetch, confirmFn, alertFn } = {}
+) {
+    if (!convo || (!convo.id && !convo.uuid)) return null;
+    const normId = normalizeConvoId(convo.id || convo.uuid);
+    if (!normId) return null;
+
+    const resolvedConfirm =
+        typeof confirmFn === 'function'
+            ? confirmFn
+            : typeof window !== 'undefined' && typeof window.confirm === 'function'
+              ? window.confirm.bind(window)
+              : typeof globalThis.confirm === 'function'
+                ? globalThis.confirm.bind(globalThis)
+                : () => false;
+
+    const displayLabel = convo.title || normId;
+    const confirmed = Boolean(
+        resolvedConfirm(
+            `确定要彻底删除对话 "${displayLabel}" 吗？\n（删除前系统将自动创建安全深层备份并从历史与侧边栏移除）`
+        )
+    );
+    if (!confirmed) {
+        return { cancelled: true };
+    }
+
+    if (typeof fetchImpl !== 'function') return null;
+
+    const params = new URLSearchParams({
+        action: 'delete',
+        uuid: normId,
+        title: convo.title || '',
+        project: convo.project || '',
+    });
+
+    const showAlert = (msg) => {
+        const resolvedAlert =
+            typeof alertFn === 'function'
+                ? alertFn
+                : typeof window !== 'undefined' && typeof window.alert === 'function'
+                  ? window.alert.bind(window)
+                  : typeof globalThis.alert === 'function'
+                    ? globalThis.alert.bind(globalThis)
+                    : null;
+        if (resolvedAlert) {
+            try {
+                resolvedAlert(msg);
+            } catch (_alertErr) {}
+        }
+    };
+
+    try {
+        const res = await fetchImpl(`${HISTORY_API_BASE}?${params.toString()}`);
+        const data = res && typeof res.json === 'function' ? await res.json() : null;
+        if (data && data.success) {
+            sessionArchivedIds.add(normId);
+            cachedItems = cachedItems.filter((item) => normalizeConvoId(item?.id || item?.uuid) !== normId);
+            if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+                window.dispatchEvent(
+                    new CustomEvent('leviosa:collection-changed', {
+                        detail: {
+                            removedUuid: normId,
+                            reason: 'delete',
+                            source: 'sidebar_project_filter',
+                        },
+                    })
+                );
+            }
+        } else {
+            showAlert(`操作失败: ${data?.error || '未知错误'}`);
+        }
+        return data;
+    } catch (err) {
+        showAlert(`操作失败: ${err?.message || '未知错误'}`);
+        return null;
+    }
+}
+
+function addElementClass(el, cls) {
+    if (!el || !cls) return;
+    if (el.classList && typeof el.classList.add === 'function') {
+        el.classList.add(cls);
+        return;
+    }
+    const parts = String(el.className || '').split(/\s+/).filter(Boolean);
+    if (!parts.includes(cls)) {
+        parts.push(cls);
+        el.className = parts.join(' ');
+    }
+}
+
+function removeElementClass(el, cls) {
+    if (!el || !cls) return;
+    if (el.classList && typeof el.classList.remove === 'function') {
+        el.classList.remove(cls);
+        return;
+    }
+    const parts = String(el.className || '').split(/\s+/).filter((c) => c && c !== cls);
+    el.className = parts.join(' ');
+}
+
+function ensureRowActionMenuElement(doc = typeof document !== 'undefined' ? document : null) {
+    if (!doc || typeof doc.createElement !== 'function') return null;
+    let menuEl = doc.getElementById(ROW_MENU_ID);
+    if (!menuEl) {
+        menuEl = doc.createElement('div');
+        menuEl.id = ROW_MENU_ID;
+        menuEl.setAttribute('role', 'menu');
+        menuEl.setAttribute('aria-label', '对话操作菜单');
+        (doc.body || doc.documentElement).appendChild(menuEl);
+    } else if (doc.body && menuEl.parentElement !== doc.body) {
+        doc.body.appendChild(menuEl);
+    }
+    return menuEl;
+}
+
+function positionRowActionMenu(menuEl, anchorBtn) {
+    if (!menuEl || !anchorBtn || typeof anchorBtn.getBoundingClientRect !== 'function') return;
+    const rect = anchorBtn.getBoundingClientRect();
+    const menuRect = typeof menuEl.getBoundingClientRect === 'function' ? menuEl.getBoundingClientRect() : null;
+    const vw = typeof window !== 'undefined' && Number(window.innerWidth) > 0 ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' && Number(window.innerHeight) > 0 ? window.innerHeight : 800;
+    const menuWidth = (menuRect && menuRect.width > 0 ? menuRect.width : 0) || Number(menuEl.offsetWidth) || 86;
+    const menuHeight = (menuRect && menuRect.height > 0 ? menuRect.height : 0) || Number(menuEl.offsetHeight) || 32;
+
+    const anchorRight = Number.isFinite(rect.right) ? rect.right : (Number(rect.left) || 0) + 20;
+    const preferredLeft = Math.round(anchorRight - menuWidth);
+    const left = Math.max(8, Math.min(preferredLeft, vw - menuWidth - 8));
+
+    const belowTop = Math.round((Number(rect.bottom) || 0) + 4);
+    const aboveTop = Math.round((Number(rect.top) || 0) - menuHeight - 4);
+    let top = belowTop;
+    if (belowTop + menuHeight > vh - 8 && aboveTop >= 8) {
+        top = aboveTop;
+    } else {
+        top = Math.max(8, Math.min(belowTop, vh - menuHeight - 8));
+    }
+
+    menuEl.style.left = `${left}px`;
+    menuEl.style.top = `${top}px`;
+}
+
+function ensureRowActionMenuListeners(doc) {
+    if (!doc || typeof doc.addEventListener !== 'function') return;
+    if (boundMenuDocs.has(doc)) return;
+    boundMenuDocs.add(doc);
+
+    doc.addEventListener('keydown', (e) => {
+        if (e && e.key === 'Escape' && activeRowMenuEl) {
+            closeRowActionMenu(doc);
+        }
+    });
+
+    doc.addEventListener(
+        'click',
+        (e) => {
+            if (!activeRowMenuEl) return;
+            const target = e && e.target;
+            if (!target || typeof target.closest !== 'function') {
+                closeRowActionMenu(doc);
+                return;
+            }
+            if (!target.closest(`#${ROW_MENU_ID}`) && !target.closest('[data-leviosa-spf-kebab="true"]')) {
+                closeRowActionMenu(doc);
+            }
+        },
+        true
+    );
+}
+
+function closeRowActionMenuIfDetached(doc) {
+    if (!activeRowMenuEl || !activeRowMenuAnchorBtn) return;
+    const isDisconnected =
+        activeRowMenuAnchorBtn.isConnected === false ||
+        activeRowMenuAnchorBtn.parentElement === null;
+    if (isDisconnected) {
+        closeRowActionMenu(doc);
+    }
+}
+
+export function closeRowActionMenu(doc = typeof document !== 'undefined' ? document : null) {
+    if (activeRowMenuAnchorBtn) {
+        try {
+            activeRowMenuAnchorBtn.setAttribute?.('aria-expanded', 'false');
+        } catch (_err) {}
+    }
+    if (activeRowMenuRowEl) {
+        try {
+            removeElementClass(activeRowMenuRowEl, 'is-menu-open');
+            activeRowMenuRowEl.removeAttribute?.('data-leviosa-menu-open');
+        } catch (_err) {}
+    }
+    const menuEl =
+        activeRowMenuEl ||
+        (doc && typeof doc.getElementById === 'function' ? doc.getElementById(ROW_MENU_ID) : null);
+    if (menuEl && menuEl.style) {
+        menuEl.style.display = 'none';
+    }
+    if (doc && typeof doc.querySelectorAll === 'function') {
+        try {
+            const openRows = doc.querySelectorAll('[data-leviosa-menu-open="true"]') || [];
+            for (const row of openRows) {
+                removeElementClass(row, 'is-menu-open');
+                row.removeAttribute?.('data-leviosa-menu-open');
+                const btn = row.querySelector?.('[data-leviosa-spf-kebab="true"]');
+                btn?.setAttribute?.('aria-expanded', 'false');
+            }
+        } catch (_err) {}
+    }
+    activeRowMenuConvoId = null;
+    activeRowMenuAnchorBtn = null;
+    activeRowMenuRowEl = null;
+    activeRowMenuEl = null;
+}
+
+export function openRowActionMenu(
+    doc = typeof document !== 'undefined' ? document : null,
+    anchorBtn,
+    convo,
+    options = {}
+) {
+    if (!doc || !anchorBtn || !convo || (!convo.id && !convo.uuid)) return null;
+    const normId = normalizeConvoId(convo.id || convo.uuid);
+    if (!normId) return null;
+
+    if (
+        activeRowMenuEl &&
+        activeRowMenuEl.style?.display !== 'none' &&
+        activeRowMenuAnchorBtn === anchorBtn
+    ) {
+        closeRowActionMenu(doc);
+        return null;
+    }
+
+    closeRowActionMenu(doc);
+    ensureRowActionMenuListeners(doc);
+
+    const menuEl = ensureRowActionMenuElement(doc);
+    if (!menuEl) return null;
+
+    const rowEl =
+        options.rowEl ||
+        (typeof anchorBtn.closest === 'function'
+            ? anchorBtn.closest('.leviosa-sfl-row, .leviosa-emb-native-row')
+            : null);
+
+    const collectedSet = options.collectedIds instanceof Set ? options.collectedIds : getEffectiveCollectedIds();
+    const isCollected = collectedSet.has(normId);
+    const collectLabel = isCollected ? '取消收藏' : '收藏对话';
+
+    menuEl.innerHTML = `
+        <button type="button" role="menuitem" class="leviosa-spf-menu-item${isCollected ? ' is-collected' : ''}" data-leviosa-spf-menu-action="collect" title="${collectLabel}" aria-label="${collectLabel}">
+            <span class="leviosa-spf-menu-icon">${buildBookmarkSvg()}</span>
+        </button>
+        <button type="button" role="menuitem" class="leviosa-spf-menu-item" data-leviosa-spf-menu-action="archive" title="归档对话" aria-label="归档对话">
+            <span class="leviosa-spf-menu-icon">${buildArchiveSvg()}</span>
+        </button>
+        <button type="button" role="menuitem" class="leviosa-spf-menu-item leviosa-spf-menu-danger" data-leviosa-spf-menu-action="delete" title="删除对话" aria-label="删除对话">
+            <span class="leviosa-spf-menu-icon">${buildTrashSvg()}</span>
+        </button>
+    `;
+
+    const invokeAfterMutation = () => {
+        if (typeof options.onAfterMutation === 'function') {
+            options.onAfterMutation();
+        }
+    };
+
+    const collectItemBtn = menuEl.querySelector('[data-leviosa-spf-menu-action="collect"]');
+    if (collectItemBtn) {
+        collectItemBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            closeRowActionMenu(doc);
+            const fn = isCollected
+                ? options.onUncollectConversation || handleUncollectConversation
+                : options.onCollectConversation || handleCollectConversation;
+            const res = fn(convo);
+            if (res && typeof res.then === 'function') {
+                res.catch(() => {}).finally(invokeAfterMutation);
+            } else {
+                invokeAfterMutation();
+            }
+        });
+    }
+
+    const archiveItemBtn = menuEl.querySelector('[data-leviosa-spf-menu-action="archive"]');
+    if (archiveItemBtn) {
+        archiveItemBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            closeRowActionMenu(doc);
+            const customHandler = options.onArchiveConversation;
+            const promise =
+                typeof customHandler === 'function' && customHandler !== handleArchiveConversation
+                    ? customHandler(convo)
+                    : handleArchiveConversation(convo, { doc });
+            Promise.resolve(promise).catch(() => {}).finally(invokeAfterMutation);
+        });
+    }
+
+    const deleteItemBtn = menuEl.querySelector('[data-leviosa-spf-menu-action="delete"]');
+    if (deleteItemBtn) {
+        deleteItemBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            closeRowActionMenu(doc);
+            const customHandler = options.onDeleteConversation;
+            const promise =
+                typeof customHandler === 'function' && customHandler !== handleDeleteConversation
+                    ? customHandler(convo)
+                    : handleDeleteConversation(convo);
+            Promise.resolve(promise)
+                .then((res) => {
+                    if (res && res.cancelled) return;
+                    invokeAfterMutation();
+                })
+                .catch(() => {});
+        });
+    }
+
+    if (menuEl.style) {
+        menuEl.style.position = 'fixed';
+        menuEl.style.zIndex = '100000';
+        menuEl.style.display = 'flex';
+    }
+    positionRowActionMenu(menuEl, anchorBtn);
+
+    anchorBtn.setAttribute?.('aria-expanded', 'true');
+    if (rowEl) {
+        addElementClass(rowEl, 'is-menu-open');
+        rowEl.setAttribute?.('data-leviosa-menu-open', 'true');
+    }
+
+    activeRowMenuConvoId = normId;
+    activeRowMenuAnchorBtn = anchorBtn;
+    activeRowMenuRowEl = rowEl;
+    activeRowMenuEl = menuEl;
+
+    return menuEl;
 }
 
 function computeTopOffset(headerOuter, listContainer) {
@@ -2510,6 +2991,7 @@ function clearFilteredListArtifacts(doc, ctx) {
     if (existingEmbedded) {
         existingEmbedded.remove();
     }
+    closeRowActionMenuIfDetached(doc);
 }
 
 function clearEmbeddedReflowArtifacts(doc, ctx) {
@@ -2517,6 +2999,7 @@ function clearEmbeddedReflowArtifacts(doc, ctx) {
     if (layer) {
         layer.remove();
     }
+    closeRowActionMenuIfDetached(doc);
     const hiddenProjWrappers = doc.querySelectorAll?.(`[${DATA_HIDDEN_PROJ_WRAPPER_ATTR}]`) || [];
     for (const wrapper of hiddenProjWrappers) {
         wrapper.removeAttribute(DATA_HIDDEN_PROJ_WRAPPER_ATTR);
@@ -2547,6 +3030,7 @@ function clearEmbeddedReflowArtifacts(doc, ctx) {
 }
 
 function restoreNativeList(doc, ctx) {
+    closeRowActionMenu(doc);
     clearFilteredListArtifacts(doc, ctx);
     clearEmbeddedReflowArtifacts(doc, ctx);
     lastRenderedListSignature = '';
@@ -2557,10 +3041,12 @@ function createConversationRowElement(
     convo,
     {
         currentUrlUuid,
-        includeArchiveButton = false,
+        collectedIds = null,
         onSelectConversation,
         onCollectConversation,
+        onUncollectConversation,
         onArchiveConversation,
+        onDeleteConversation,
         onAfterMutation,
     }
 ) {
@@ -2583,22 +3069,20 @@ function createConversationRowElement(
         <div class="leviosa-sfl-right">
             ${convo.isRunning ? '<span class="leviosa-sfl-running" title="运行中"></span>' : ''}
             ${convo.relativeTime ? `<span class="leviosa-sfl-time">${escapeHtml(convo.relativeTime)}</span>` : ''}
-            <button type="button" class="leviosa-sfl-action leviosa-sfl-collect" data-leviosa-spf-collect="true" title="收藏对话" aria-label="收藏对话">
-                ${buildBookmarkSvg()}
+            <button type="button" class="leviosa-sfl-action leviosa-sfl-kebab" data-leviosa-spf-kebab="true" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">
+                ${buildKebabSvg()}
             </button>
-            ${
-                includeArchiveButton
-                    ? `<button type="button" class="leviosa-sfl-action leviosa-sfl-archive" data-leviosa-spf-archive="true" title="归档对话" aria-label="归档对话">${buildArchiveSvg()}</button>`
-                    : ''
-            }
         </div>
     `;
 
     warmProjectColor(convo.project, (proj, color) => applyResolvedColorToDom(proj, color, doc));
     bindRowActionHandlers(row, doc, convo, {
+        collectedIds,
         onSelectConversation,
         onCollectConversation,
+        onUncollectConversation,
         onArchiveConversation,
+        onDeleteConversation,
         onAfterMutation,
     });
 
@@ -2611,9 +3095,12 @@ function createNativeStyledConversationRow(
     {
         currentUrlUuid,
         extraClass = '',
+        collectedIds = null,
         onSelectConversation,
         onCollectConversation,
+        onUncollectConversation,
         onArchiveConversation,
+        onDeleteConversation,
         onAfterMutation,
     }
 ) {
@@ -2643,11 +3130,8 @@ function createNativeStyledConversationRow(
             <span class="leviosa-emb-line1-right">
                 ${convo.isRunning ? '<span class="leviosa-sfl-running" title="运行中"></span>' : ''}
                 ${convo.relativeTime ? `<span class="leviosa-emb-time text-xs text-muted-foreground">${escapeHtml(convo.relativeTime)}</span>` : ''}
-                <button type="button" class="leviosa-sfl-action leviosa-sfl-collect" data-leviosa-spf-collect="true" title="收藏对话" aria-label="收藏对话">
-                    ${buildBookmarkSvg()}
-                </button>
-                <button type="button" class="leviosa-sfl-action leviosa-sfl-archive" data-leviosa-spf-archive="true" title="归档对话" aria-label="归档对话">
-                    ${buildArchiveSvg()}
+                <button type="button" class="leviosa-sfl-action leviosa-sfl-kebab" data-leviosa-spf-kebab="true" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">
+                    ${buildKebabSvg()}
                 </button>
             </span>
         </div>
@@ -2659,9 +3143,12 @@ function createNativeStyledConversationRow(
 
     warmProjectColor(convo.project, (proj, color) => applyResolvedColorToDom(proj, color, doc));
     bindRowActionHandlers(row, doc, convo, {
+        collectedIds,
         onSelectConversation,
         onCollectConversation,
+        onUncollectConversation,
         onArchiveConversation,
+        onDeleteConversation,
         onAfterMutation,
     });
 
@@ -2673,38 +3160,29 @@ function bindRowActionHandlers(
     doc,
     convo,
     {
+        collectedIds,
         onSelectConversation,
         onCollectConversation,
+        onUncollectConversation,
         onArchiveConversation,
+        onDeleteConversation,
         onAfterMutation,
     }
 ) {
-    const collectBtn = row.querySelector('[data-leviosa-spf-collect="true"]');
-    if (collectBtn) {
-        collectBtn.addEventListener('click', (e) => {
+    const kebabBtn = row.querySelector('[data-leviosa-spf-kebab="true"]');
+    if (kebabBtn) {
+        kebabBtn.addEventListener('click', (e) => {
             e.preventDefault();
             e.stopPropagation();
-            onCollectConversation(convo);
-            if (typeof onAfterMutation === 'function') {
-                onAfterMutation();
-            }
-        });
-    }
-
-    const archiveBtn = row.querySelector('[data-leviosa-spf-archive="true"]');
-    if (archiveBtn) {
-        archiveBtn.addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            archiveBtn.disabled = true;
-            Promise.resolve(onArchiveConversation(convo))
-                .catch(() => {})
-                .finally(() => {
-                    archiveBtn.disabled = false;
-                    if (typeof onAfterMutation === 'function') {
-                        onAfterMutation();
-                    }
-                });
+            openRowActionMenu(doc, kebabBtn, convo, {
+                rowEl: row,
+                collectedIds,
+                onCollectConversation,
+                onUncollectConversation,
+                onArchiveConversation,
+                onDeleteConversation,
+                onAfterMutation,
+            });
         });
     }
 
@@ -2712,11 +3190,11 @@ function bindRowActionHandlers(
         if (
             e.target &&
             typeof e.target.closest === 'function' &&
-            (e.target.closest('[data-leviosa-spf-collect="true"]') ||
-                e.target.closest('[data-leviosa-spf-archive="true"]'))
+            e.target.closest('[data-leviosa-spf-kebab="true"]')
         ) {
             return;
         }
+        closeRowActionMenu(doc);
         e.preventDefault();
         e.stopPropagation();
         if (typeof onSelectConversation === 'function') {
@@ -2770,7 +3248,7 @@ function applyNativeWrapperReflow(listContainer, headerOuter, layout) {
             continue;
         }
 
-        if (layout.hiddenWrapperIds.has(uuid)) {
+        if (layout.hiddenWrapperIds.has(uuid) || sessionArchivedIds.has(uuid)) {
             if (child.getAttribute?.(DATA_HIDDEN_PROJ_WRAPPER_ATTR) !== 'true') {
                 child.setAttribute(DATA_HIDDEN_PROJ_WRAPPER_ATTR, 'true');
             }
@@ -2825,7 +3303,16 @@ function ensureScrollListenerBound(scrollContainer, doc) {
         });
     };
 
-    scrollContainer.addEventListener('scroll', scheduleScrollSync, { passive: true });
+    scrollContainer.addEventListener(
+        'scroll',
+        () => {
+            if (activeRowMenuEl) {
+                closeRowActionMenu(doc);
+            }
+            scheduleScrollSync();
+        },
+        { passive: true }
+    );
 }
 
 function extractDomFallbackConvo(wrapper, uuid) {
@@ -2978,7 +3465,9 @@ export function syncSidebarFilterState(
         toleranceMs: overrideToleranceMs = HIDDEN_BREAKOUT_TOLERANCE_MS,
         onSelectConversation = navigateToConversation,
         onCollectConversation = handleCollectConversation,
+        onUncollectConversation = handleUncollectConversation,
         onArchiveConversation = handleArchiveConversation,
+        onDeleteConversation = handleDeleteConversation,
         onClearFilter = () => setSelectedProject(null),
     } = options;
 
@@ -3039,6 +3528,7 @@ export function syncSidebarFilterState(
         if (listEl.parentElement !== listContainer) {
             listContainer.appendChild(listEl);
         }
+        ensureScrollListenerBound(findScrollContainer(listContainer), doc);
 
         const topOffset = measureListTopOffset(headerOuter, listContainer, listEl);
         const nextPaddingTop = `${topOffset}px`;
@@ -3068,6 +3558,7 @@ export function syncSidebarFilterState(
         lastRenderedListSignature = signature;
 
         listEl.innerHTML = '';
+        closeRowActionMenuIfDetached(doc);
 
         if (isLoadingConversations && sourceConvos.length === 0) {
             const loadingEl = doc.createElement('div');
@@ -3107,10 +3598,12 @@ export function syncSidebarFilterState(
         for (const convo of filtered) {
             const row = createConversationRowElement(doc, convo, {
                 currentUrlUuid,
-                includeArchiveButton: false,
+                collectedIds: overrideCollectedIds ? collectedIds : null,
                 onSelectConversation,
                 onCollectConversation,
+                onUncollectConversation,
                 onArchiveConversation,
+                onDeleteConversation,
                 onAfterMutation: rerenderFiltered,
             });
             listEl.appendChild(row);
@@ -3307,6 +3800,7 @@ export function syncSidebarFilterState(
     if (blocksHost.dataset.leviosaBlocksSig !== blocksSignature) {
         blocksHost.dataset.leviosaBlocksSig = blocksSignature;
         blocksHost.innerHTML = '';
+        closeRowActionMenuIfDetached(doc);
 
         for (const block of layout.blocks) {
             const proj = block.project;
@@ -3389,9 +3883,12 @@ export function syncSidebarFilterState(
                 for (const childConvo of block.conversations) {
                     const childRow = createNativeStyledConversationRow(doc, childConvo, {
                         currentUrlUuid,
+                        collectedIds: overrideCollectedIds ? effectiveCollectedIds : null,
                         onSelectConversation,
                         onCollectConversation,
+                        onUncollectConversation,
                         onArchiveConversation,
+                        onDeleteConversation,
                         onAfterMutation: () => rerenderEmbedded(),
                     });
                     childrenWrap.appendChild(childRow);
@@ -3498,14 +3995,18 @@ export function syncSidebarFilterState(
     if (fillersHost.dataset.leviosaFillersSig !== fillersSignature) {
         fillersHost.dataset.leviosaFillersSig = fillersSignature;
         fillersHost.innerHTML = '';
+        closeRowActionMenuIfDetached(doc);
 
         for (const { convo, targetY } of gapFillers) {
             const fillerRow = createNativeStyledConversationRow(doc, convo, {
                 currentUrlUuid,
                 extraClass: 'leviosa-emb-gap-filler',
+                collectedIds: overrideCollectedIds ? effectiveCollectedIds : null,
                 onSelectConversation,
                 onCollectConversation,
+                onUncollectConversation,
                 onArchiveConversation,
+                onDeleteConversation,
                 onAfterMutation: () => rerenderEmbedded(),
             });
             fillerRow.style.transform = `translateY(${targetY}px)`;
@@ -3661,6 +4162,12 @@ export function initSidebarProjectFilter() {
             getHiddenProjectsSet,
             hydrateHiddenProjects,
             syncSidebarFilterState,
+            openRowActionMenu,
+            closeRowActionMenu,
+            handleCollectConversation,
+            handleUncollectConversation,
+            handleArchiveConversation,
+            handleDeleteConversation,
         };
     }
 
@@ -3683,6 +4190,7 @@ export function initSidebarProjectFilter() {
     }
 
     ensureReduxSubscription(document, () => scheduleSync(document));
+    ensureRowActionMenuListeners(document);
 
     /**
      * BUGFIX (Task #126 — Persistent MutationObserver Record Filtering):
@@ -3804,6 +4312,9 @@ export function initSidebarProjectFilter() {
 
         window.addEventListener('resize', () => {
             cachedLayoutMetrics = null;
+            if (activeRowMenuEl) {
+                closeRowActionMenu(document);
+            }
             if (isDropdownOpen) {
                 const dropdown = document.getElementById(DROPDOWN_ID);
                 const btn = document.getElementById(TRIGGER_BTN_ID);
@@ -3893,4 +4404,5 @@ export function _resetFilterStateForTesting() {
     IN_FLIGHT_COLOR_PROJECTS.clear();
     measuredExpandedBlockHeights.clear();
     cachedLayoutMetrics = null;
+    closeRowActionMenu(typeof document !== 'undefined' ? document : null);
 }

@@ -225,13 +225,21 @@ export function injectSidebarButton() {
     }
 
     try {
-        const idsSet = window.leviosaCollectionPanelApi?.getCollectedIdsSet?.();
-        if (idsSet) {
+        const colApi = window.leviosaCollectionPanelApi;
+        const count = typeof colApi?.getVisibleCollectionCount === 'function'
+            ? colApi.getVisibleCollectionCount()
+            : colApi?.getCollectedIdsSet?.()?.size;
+        if (typeof count === 'number') {
             const badge = collectionBtn.querySelector('#leviosa-collection-badge');
             if (badge) {
-                const count = idsSet.size;
-                badge.textContent = count > 99 ? '99+' : String(count);
-                badge.style.display = count > 0 ? 'inline-flex' : 'none';
+                const nextText = count > 99 ? '99+' : String(count);
+                if (badge.textContent !== nextText) {
+                    badge.textContent = nextText;
+                }
+                const nextDisplay = count > 0 ? 'inline-flex' : 'none';
+                if (badge.style.display !== nextDisplay) {
+                    badge.style.display = nextDisplay;
+                }
             }
         }
     } catch (_err) {}

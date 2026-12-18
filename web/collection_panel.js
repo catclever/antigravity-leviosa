@@ -27,6 +27,7 @@ const PROJECT_COLOR_CACHE = new Map();
 
 let initialized = false;
 let isPanelOpen = false;
+let isHiddenSectionExpanded = false;
 let panelEl = null;
 let searchQuery = '';
 let isListLoading = false;
@@ -112,13 +113,17 @@ function normalizeStateShape(raw) {
             : normalizeUuid(item.id !== undefined ? item.id : item.uuid);
         if (!id || seenFavs.has(id)) continue;
         seenFavs.add(id);
-        favorites.push({
+        const fav = {
             id,
             title: typeof item === 'object' && typeof item.title === 'string' ? item.title.trim() : '',
             project: typeof item === 'object' && typeof item.project === 'string' ? item.project.trim() : '',
             note: typeof item === 'object' && typeof item.note === 'string' ? item.note.trim() : '',
             addedAt: typeof item === 'object' && typeof item.addedAt === 'string' ? item.addedAt : new Date().toISOString(),
-        });
+        };
+        if (Boolean(item && typeof item === 'object' && item.hidden)) {
+            fav.hidden = true;
+        }
+        favorites.push(fav);
     }
 
     const rawPinned = obj.pinnedSnapshot && typeof obj.pinnedSnapshot === 'object' ? obj.pinnedSnapshot : {};
@@ -183,7 +188,7 @@ function dispatchCollectionChanged(detail = {}) {
         window.dispatchEvent(new CustomEvent('leviosa:collection-changed', {
             detail: {
                 source: 'collection_panel',
-                count: favoritesSet.size,
+                count: getVisibleCollectionCount(),
                 ...detail,
             },
         }));
@@ -192,6 +197,16 @@ function dispatchCollectionChanged(detail = {}) {
 
 export function getCollectedIdsSet() {
     return new Set(favoritesSet);
+}
+
+export function getVisibleCollectionCount() {
+    let count = 0;
+    for (const fav of collectionsState.favorites) {
+        if (fav && !fav.hidden) {
+            count++;
+        }
+    }
+    return count;
 }
 
 export function _resetCollectionStateForTesting() {
@@ -206,6 +221,7 @@ export function _resetCollectionStateForTesting() {
     activationStartedAt = 0;
     lastMenuTriggerConvo = null;
     isPanelOpen = false;
+    isHiddenSectionExpanded = false;
     searchQuery = '';
     enrichedItems = [];
     enrichedLoaded = false;
@@ -394,7 +410,7 @@ export function updateCollectionButtonBadge() {
     if (typeof document === 'undefined') return;
     const badge = document.getElementById('leviosa-collection-badge');
     const btn = document.getElementById('leviosa-collection-button');
-    const count = favoritesSet.size;
+    const count = getVisibleCollectionCount();
 
     if (badge) {
         const nextText = count > 99 ? '99+' : String(count);
@@ -606,6 +622,7 @@ export async function collectConversation(meta, options = {}) {
     const title = (typeof meta === 'object' && meta && typeof meta.title === 'string') ? meta.title.trim() : '';
     const project = (typeof meta === 'object' && meta && typeof meta.project === 'string') ? meta.project.trim() : '';
     const note = (typeof meta === 'object' && meta && typeof meta.note === 'string') ? meta.note.trim() : '';
+    const hasHiddenOverride = typeof meta === 'object' && meta && meta.hidden !== undefined;
     const nowIso = new Date().toISOString();
 
     mutationSeq++;
@@ -615,21 +632,30 @@ export async function collectConversation(meta, options = {}) {
     const existingIdx = nextFavorites.findIndex(item => item.id === uuid);
     if (existingIdx >= 0) {
         const prev = nextFavorites[existingIdx];
-        nextFavorites[existingIdx] = {
+        const nextHidden = hasHiddenOverride ? Boolean(meta.hidden) : Boolean(prev.hidden);
+        const updatedEntry = {
             id: uuid,
             title: title || prev.title,
             project: project || prev.project,
             note: note || prev.note,
             addedAt: prev.addedAt || nowIso,
         };
+        if (nextHidden) {
+            updatedEntry.hidden = true;
+        }
+        nextFavorites[existingIdx] = updatedEntry;
     } else {
-        nextFavorites.unshift({
+        const newEntry = {
             id: uuid,
             title,
             project,
             note,
             addedAt: nowIso,
-        });
+        };
+        if (hasHiddenOverride && Boolean(meta.hidden)) {
+            newEntry.hidden = true;
+        }
+        nextFavorites.unshift(newEntry);
     }
 
     saveLocalCollections({
@@ -649,13 +675,17 @@ export async function collectConversation(meta, options = {}) {
     }
 
     try {
-        const payloadB64 = encodePayloadB64Url({
+        const payloadObj = {
             id: uuid,
             title,
             project,
             note,
             addedAt: nowIso,
-        });
+        };
+        if (hasHiddenOverride) {
+            payloadObj.hidden = Boolean(meta.hidden);
+        }
+        const payloadB64 = encodePayloadB64Url(payloadObj);
         const url = `${API_BASE}?action=add&nocache=1&_t=${Date.now()}&payload_b64=${encodeURIComponent(payloadB64)}`;
         const res = await fetchImpl(url);
         const data = await res.json();
@@ -667,6 +697,77 @@ export async function collectConversation(meta, options = {}) {
             fetchAndRenderCollectionList();
         }
         return data || { success: true, id: uuid };
+    } catch (err) {
+        return { success: false, error: err?.message || String(err), id: uuid };
+    }
+}
+
+export async function toggleFavoriteHidden(rawUuid, forceHidden = null, options = {}) {
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
+    const uuid = normalizeUuid(rawUuid);
+    if (!uuid) {
+        return { success: false, error: 'Invalid uuid' };
+    }
+
+    const idx = collectionsState.favorites.findIndex(item => item.id === uuid);
+    if (idx < 0) {
+        return { success: false, error: 'Favorite not found' };
+    }
+
+    const prev = collectionsState.favorites[idx];
+    const targetHidden = typeof forceHidden === 'boolean' ? forceHidden : !Boolean(prev.hidden);
+    const nowIso = new Date().toISOString();
+
+    mutationSeq++;
+    const opSeq = mutationSeq;
+
+    const nextFavorites = collectionsState.favorites.slice();
+    const updatedEntry = { ...prev };
+    if (targetHidden) {
+        updatedEntry.hidden = true;
+    } else {
+        delete updatedEntry.hidden;
+    }
+    nextFavorites[idx] = updatedEntry;
+
+    if (Array.isArray(enrichedItems) && enrichedItems.length > 0) {
+        enrichedItems = enrichedItems.map(item => (
+            item && normalizeUuid(item.id) === uuid
+                ? { ...item, hidden: targetHidden }
+                : item
+        ));
+    }
+
+    saveLocalCollections({
+        ...collectionsState,
+        updatedAt: nowIso,
+        favorites: nextFavorites,
+    });
+    updateCollectionButtonBadge();
+    dispatchCollectionChanged({ hiddenToggledUuid: uuid, hidden: targetHidden });
+    if (isPanelOpen) {
+        renderPanelBody();
+    }
+
+    if (options.skipBackend || typeof fetchImpl !== 'function') {
+        return { success: true, id: uuid, hidden: targetHidden, localOnly: true };
+    }
+
+    try {
+        const payloadB64 = encodePayloadB64Url({ uuid, hidden: targetHidden });
+        const url = `${API_BASE}?action=set_favorite_hidden&nocache=1&_t=${Date.now()}&payload_b64=${encodeURIComponent(payloadB64)}`;
+        const res = await fetchImpl(url);
+        const data = await res.json();
+        if (data && data.success && data.collections && mutationSeq === opSeq) {
+            saveLocalCollections(data.collections);
+            updateCollectionButtonBadge();
+            if (isPanelOpen) {
+                renderPanelBody();
+            } else {
+                renderPanelHeaderActions();
+            }
+        }
+        return data || { success: true, id: uuid, hidden: targetHidden };
     } catch (err) {
         return { success: false, error: err?.message || String(err), id: uuid };
     }
@@ -1314,8 +1415,20 @@ const COLLECTION_PANEL_CSS = `
             border: 1px solid rgba(168, 85, 247, 0.28);
         }
 
-        #${PANEL_ID} .lcp-remove-btn {
+        #${PANEL_ID} .lcp-item-actions {
             display: none;
+            align-items: center;
+            gap: 4px;
+            flex-shrink: 0;
+        }
+
+        #${PANEL_ID} .lcp-item:hover .lcp-item-actions,
+        #${PANEL_ID} .lcp-item:focus-within .lcp-item-actions {
+            display: inline-flex;
+        }
+
+        #${PANEL_ID} .lcp-row-action-btn {
+            display: inline-flex;
             align-items: center;
             justify-content: center;
             flex-shrink: 0;
@@ -1330,14 +1443,66 @@ const COLLECTION_PANEL_CSS = `
             transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
         }
 
-        #${PANEL_ID} .lcp-item:hover .lcp-remove-btn {
-            display: inline-flex;
+        #${PANEL_ID} .lcp-hide-btn:hover {
+            background: rgba(245, 158, 11, 0.18);
+            border-color: rgba(245, 158, 11, 0.42);
+            color: rgb(253, 224, 71);
         }
 
         #${PANEL_ID} .lcp-remove-btn:hover {
             background: rgba(239, 68, 68, 0.20);
             border-color: rgba(239, 68, 68, 0.42);
             color: rgb(252, 165, 165);
+        }
+
+        #${PANEL_ID} .lcp-empty-visible {
+            padding: 14px 10px 8px 10px;
+            text-align: center;
+            font-size: 11px;
+            color: rgba(156, 163, 175, 0.72);
+        }
+
+        #${PANEL_ID} .lcp-hidden-divider {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 8px 6px 6px 6px;
+            margin-top: 4px;
+            cursor: pointer;
+            user-select: none;
+            color: rgba(156, 163, 175, 0.78);
+            font-size: 11px;
+            transition: color 0.12s ease;
+        }
+
+        #${PANEL_ID} .lcp-hidden-divider:hover {
+            color: #e5e7eb;
+        }
+
+        #${PANEL_ID} .lcp-hidden-line {
+            flex: 1 1 auto;
+            height: 1px;
+            background: rgba(255, 255, 255, 0.10);
+        }
+
+        #${PANEL_ID} .lcp-hidden-label {
+            flex-shrink: 0;
+            white-space: nowrap;
+            letter-spacing: 0.01em;
+        }
+
+        #${PANEL_ID} .lcp-hidden-list {
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+        }
+
+        #${PANEL_ID} .lcp-item.is-hidden {
+            opacity: 0.78;
+        }
+
+        #${PANEL_ID} .lcp-item.is-hidden:hover {
+            opacity: 1;
         }
 
         #${PANEL_ID} .lcp-empty {
@@ -1532,7 +1697,15 @@ function positionPanel() {
 
 function getDisplayItems() {
     if (enrichedLoaded) {
-        return enrichedItems;
+        const favMap = new Map(collectionsState.favorites.map(fav => [fav.id, fav]));
+        return enrichedItems.map(item => {
+            const normId = normalizeUuid(item && item.id) || item.id;
+            const fav = favMap.get(normId);
+            return {
+                ...item,
+                hidden: fav ? Boolean(fav.hidden) : Boolean(item.hidden),
+            };
+        });
     }
     return collectionsState.favorites.map(fav => ({
         id: fav.id,
@@ -1540,6 +1713,7 @@ function getDisplayItems() {
         project: fav.project || 'General',
         note: fav.note || '',
         addedAt: fav.addedAt,
+        hidden: Boolean(fav.hidden),
         isRunning: false,
         archived: false,
         coldArchived: false,
@@ -1564,7 +1738,7 @@ function renderPanelHeaderActions() {
     const importPinnedBtn = panelEl.querySelector('#lcp-import-pinned-btn');
 
     if (countPill) {
-        const nextCountText = String(favoritesSet.size);
+        const nextCountText = String(getVisibleCollectionCount());
         if (countPill.textContent !== nextCountText) {
             countPill.textContent = nextCountText;
         }
@@ -1640,6 +1814,13 @@ function applyProjectDotColor(projectName) {
     }).catch(() => {});
 }
 
+function buildEyeSvg(isHidden) {
+    if (isHidden) {
+        return `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
+    }
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"></path><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"></path><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"></path><path d="m2 2 20 20"></path></svg>`;
+}
+
 function renderPanelBody() {
     if (!panelEl) return;
     renderPanelHeaderActions();
@@ -1677,10 +1858,11 @@ function renderPanelBody() {
     }
 
     const activeUrlUuid = getCurrentUrlUuid();
-    listEl.innerHTML = filtered.map(item => {
+    const renderItemHtml = (item) => {
         const proj = item.project || 'General';
         const cachedColor = PROJECT_COLOR_CACHE.get(proj) || '';
         const isCurrent = activeUrlUuid === item.id;
+        const isHidden = Boolean(item.hidden);
         const statusPills = [];
         if (item.isRunning) {
             statusPills.push(`<span class="lcp-pill lcp-pill-running">Running</span>`);
@@ -1696,7 +1878,7 @@ function renderPanelBody() {
         }
 
         return `
-            <div class="lcp-item ${isCurrent ? 'is-active' : ''}" data-lcp-uuid="${escapeHtml(item.id)}">
+            <div class="lcp-item ${isCurrent ? 'is-active' : ''} ${isHidden ? 'is-hidden' : ''}" data-lcp-uuid="${escapeHtml(item.id)}">
                 <div class="lcp-item-main">
                     <div class="lcp-item-top">
                         <span class="lcp-dot" data-lcp-dot-project="${escapeHtml(proj)}" style="${cachedColor ? `background-color:${escapeHtml(cachedColor)};` : ''}"></span>
@@ -1708,15 +1890,44 @@ function renderPanelBody() {
                         ${statusPills.join('')}
                     </div>
                 </div>
-                <button type="button" class="lcp-remove-btn" data-lcp-remove="${escapeHtml(item.id)}" title="从收藏夹移出" aria-label="从收藏夹移出">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M18 6 6 18"></path>
-                        <path d="m6 6 12 12"></path>
-                    </svg>
-                </button>
+                <div class="lcp-item-actions">
+                    <button type="button" class="lcp-row-action-btn lcp-hide-btn" data-lcp-toggle-hidden="${escapeHtml(item.id)}" data-lcp-is-hidden="${isHidden ? 'true' : 'false'}" title="${isHidden ? '取消隐藏收藏' : '隐藏收藏（不计入数量，长期收纳）'}" aria-label="${isHidden ? '取消隐藏收藏' : '隐藏收藏'}">${buildEyeSvg(isHidden)}</button>
+                    <button type="button" class="lcp-row-action-btn lcp-remove-btn" data-lcp-remove="${escapeHtml(item.id)}" title="从收藏夹移出" aria-label="从收藏夹移出">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M18 6 6 18"></path>
+                            <path d="m6 6 12 12"></path>
+                        </svg>
+                    </button>
+                </div>
             </div>
         `;
-    }).join('');
+    };
+
+    const visibleFiltered = filtered.filter(item => !item.hidden);
+    const hiddenFiltered = filtered.filter(item => Boolean(item.hidden));
+    const showHidden = Boolean(isHiddenSectionExpanded || q);
+
+    const htmlParts = [];
+    if (visibleFiltered.length > 0) {
+        htmlParts.push(visibleFiltered.map(renderItemHtml).join(''));
+    } else if (hiddenFiltered.length > 0 && !q) {
+        htmlParts.push(`<div class="lcp-empty-visible">当前列表收藏均已隐藏，可在下方展开查看</div>`);
+    }
+
+    if (hiddenFiltered.length > 0) {
+        htmlParts.push(`
+            <div id="lcp-hidden-divider" class="lcp-hidden-divider" data-lcp-toggle-hidden-drawer="true" role="button" tabindex="0" aria-expanded="${showHidden ? 'true' : 'false'}">
+                <div class="lcp-hidden-line"></div>
+                <span class="lcp-hidden-label">hidden</span>
+                <div class="lcp-hidden-line"></div>
+            </div>
+        `);
+        if (showHidden) {
+            htmlParts.push(`<div id="lcp-hidden-list" class="lcp-hidden-list">${hiddenFiltered.map(renderItemHtml).join('')}</div>`);
+        }
+    }
+
+    listEl.innerHTML = htmlParts.join('');
 
     const seenProjects = new Set();
     for (const item of filtered) {
@@ -1729,12 +1940,23 @@ function renderPanelBody() {
 
     listEl.querySelectorAll('.lcp-item').forEach(rowEl => {
         rowEl.addEventListener('click', (e) => {
-            if (e.target.closest('[data-lcp-remove]')) return;
+            if (e.target.closest('[data-lcp-remove], [data-lcp-toggle-hidden]')) return;
             e.preventDefault();
             e.stopPropagation();
             const uuid = rowEl.getAttribute('data-lcp-uuid');
             if (uuid) {
                 activateConversationFromPanel(uuid);
+            }
+        });
+    });
+
+    listEl.querySelectorAll('[data-lcp-toggle-hidden]').forEach(btnEl => {
+        btnEl.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const uuid = btnEl.getAttribute('data-lcp-toggle-hidden');
+            if (uuid) {
+                toggleFavoriteHidden(uuid);
             }
         });
     });
@@ -1746,6 +1968,21 @@ function renderPanelBody() {
             const uuid = btnEl.getAttribute('data-lcp-remove');
             if (uuid) {
                 uncollectConversation(uuid);
+            }
+        });
+    });
+
+    listEl.querySelectorAll('[data-lcp-toggle-hidden-drawer]').forEach(dividerEl => {
+        const handleToggle = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            isHiddenSectionExpanded = !isHiddenSectionExpanded;
+            renderPanelBody();
+        };
+        dividerEl.addEventListener('click', handleToggle);
+        dividerEl.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                handleToggle(e);
             }
         });
     });
@@ -1807,6 +2044,7 @@ export function toggleCollectionPanel(forceState = null) {
             }, 30);
         }
     } else {
+        isHiddenSectionExpanded = false;
         el.style.display = 'none';
     }
 
@@ -1985,8 +2223,10 @@ export function initCollectionPanel() {
             toggleCollectionPanel,
             syncPinnedToBackend,
             getCollectedIdsSet,
+            getVisibleCollectionCount,
             collectConversation,
             uncollectConversation,
+            toggleFavoriteHidden,
         };
     }
 

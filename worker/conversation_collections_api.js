@@ -98,6 +98,7 @@ function normalizeFavorites(rawFavorites, fallbackIso) {
         let project = '';
         let note = '';
         let addedAt = null;
+        let hidden = false;
 
         if (typeof entry === 'string') {
             rawId = entry;
@@ -107,6 +108,7 @@ function normalizeFavorites(rawFavorites, fallbackIso) {
             project = typeof entry.project === 'string' ? entry.project.trim() : '';
             note = typeof entry.note === 'string' ? entry.note.trim() : '';
             addedAt = normalizeIsoOrNull(entry.addedAt);
+            hidden = parseExplicitBoolean(entry.hidden) === true;
         } else {
             continue;
         }
@@ -115,13 +117,17 @@ function normalizeFavorites(rawFavorites, fallbackIso) {
         if (!id || seen.has(id)) continue;
         seen.add(id);
 
-        out.push({
+        const normalizedEntry = {
             id,
             title,
             project,
             note,
             addedAt: addedAt || defaultIso
-        });
+        };
+        if (hidden) {
+            normalizedEntry.hidden = true;
+        }
+        out.push(normalizedEntry);
     }
 
     return out;
@@ -549,6 +555,8 @@ async function handleListFavorites(collections) {
         return {
             success: true,
             total: 0,
+            visibleCount: 0,
+            hiddenCount: 0,
             items: [],
             pinnedIds
         };
@@ -647,6 +655,7 @@ async function handleListFavorites(collections) {
             project,
             note: fav.note || '',
             addedAt: fav.addedAt,
+            hidden: Boolean(fav.hidden),
             isRunning,
             archived,
             coldArchived: isColdArchived,
@@ -657,9 +666,14 @@ async function handleListFavorites(collections) {
         };
     });
 
+    const visibleCount = items.filter(i => !i.hidden).length;
+    const hiddenCount = items.filter(i => Boolean(i.hidden)).length;
+
     return {
         success: true,
         total: items.length,
+        visibleCount,
+        hiddenCount,
         items,
         pinnedIds
     };
@@ -741,6 +755,8 @@ async function handleConversationCollections(query = {}) {
             const hasTitle = payload.title !== undefined || query.title !== undefined;
             const hasProject = payload.project !== undefined || query.project !== undefined;
             const hasNote = payload.note !== undefined || query.note !== undefined;
+            const hasHidden = payload.hidden !== undefined || query.hidden !== undefined;
+            const rawHidden = payload.hidden !== undefined ? payload.hidden : query.hidden;
             const nextTitle = hasTitle ? String(payload.title !== undefined ? payload.title : safeDecodeParam(query.title)).trim() : '';
             const nextProject = hasProject ? String(payload.project !== undefined ? payload.project : safeDecodeParam(query.project)).trim() : '';
             const nextNote = hasNote ? String(payload.note !== undefined ? payload.note : safeDecodeParam(query.note)).trim() : '';
@@ -753,23 +769,34 @@ async function handleConversationCollections(query = {}) {
 
             if (idx >= 0) {
                 const prev = nextFavorites[idx];
-                nextFavorites[idx] = {
+                const nextHidden = hasHidden
+                    ? (parseExplicitBoolean(rawHidden) === true)
+                    : Boolean(prev.hidden);
+                const updatedEntry = {
                     id,
                     title: hasTitle && nextTitle ? nextTitle : prev.title,
                     project: hasProject && nextProject ? nextProject : prev.project,
                     note: hasNote ? nextNote : prev.note,
                     addedAt: prev.addedAt || nowIso
                 };
+                if (nextHidden) {
+                    updatedEntry.hidden = true;
+                }
+                nextFavorites[idx] = updatedEntry;
             } else {
                 added = true;
                 const entryAddedAt = normalizeIsoOrNull(payload.addedAt) || nowIso;
-                nextFavorites.unshift({
+                const newEntry = {
                     id,
                     title: nextTitle,
                     project: nextProject,
                     note: nextNote,
                     addedAt: entryAddedAt
-                });
+                };
+                if (hasHidden && parseExplicitBoolean(rawHidden) === true) {
+                    newEntry.hidden = true;
+                }
+                nextFavorites.unshift(newEntry);
             }
 
             const written = writeCollectionsAtomic(filePath, {
@@ -936,6 +963,68 @@ async function handleConversationCollections(query = {}) {
                 project,
                 hidden: targetHidden,
                 hiddenProjects: written.hiddenProjects,
+                collections: formatCollectionsPayload(written),
+                updatedAt: written.updatedAt
+            };
+        }
+
+        if (action === 'set_favorite_hidden') {
+            const decoded = query && query.payload_b64 ? decodePayloadB64(query.payload_b64) : null;
+            if (query && query.payload_b64 && (!decoded || typeof decoded !== 'object' || Array.isArray(decoded))) {
+                return {
+                    success: false,
+                    error: 'Invalid payload_b64'
+                };
+            }
+
+            const payload = decoded || {};
+            const rawId = payload.id !== undefined
+                ? payload.id
+                : (payload.uuid !== undefined ? payload.uuid : safeDecodeParam(query.uuid || query.id || ''));
+            const id = normalizeUuid(rawId);
+            if (!id) {
+                return {
+                    success: false,
+                    error: 'Missing or invalid uuid'
+                };
+            }
+
+            const explicitHidden = query.hidden !== undefined
+                ? parseExplicitBoolean(query.hidden)
+                : parseExplicitBoolean(payload.hidden);
+
+            const nowIso = new Date().toISOString();
+            const existing = readCollectionsWithMeta(filePath).collections;
+            const idx = existing.favorites.findIndex(item => item.id === id);
+            if (idx < 0) {
+                return {
+                    success: false,
+                    error: 'Favorite not found'
+                };
+            }
+
+            const targetHidden = explicitHidden !== null ? explicitHidden : !Boolean(existing.favorites[idx].hidden);
+            const nextFavorites = existing.favorites.slice();
+            const updated = { ...nextFavorites[idx] };
+            if (targetHidden) {
+                updated.hidden = true;
+            } else {
+                delete updated.hidden;
+            }
+            nextFavorites[idx] = updated;
+
+            const written = writeCollectionsAtomic(filePath, {
+                version: 1,
+                updatedAt: nowIso,
+                favorites: nextFavorites,
+                pinnedSnapshot: existing.pinnedSnapshot,
+                hiddenProjects: existing.hiddenProjects
+            });
+
+            return {
+                success: true,
+                id,
+                hidden: targetHidden,
                 collections: formatCollectionsPayload(written),
                 updatedAt: written.updatedAt
             };
