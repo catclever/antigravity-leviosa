@@ -203,12 +203,6 @@ Replaces the native History button with an enhanced `Conversation History ⚡` c
 - **Subagent Isolation & One-Click Cleanup:** Automatically filters out background subagent and CLI trajectories from the main view while displaying a live `Subagents` counter badge in the header—complete with a one-click cleanup action to purge subagent `.pb` files, DB rows, and `brain` folders.
 - **Smart De-noising & SPA Routing:** Filters out empty `Untitled` draft sessions, auto-derives semantic titles from the first prompt or `/goal` command, and switches conversations instantaneously without page reloads via TanStack Router (`window.__TSR_ROUTER__.navigate`).
 
-### 15. `account_login_inject.js` & `account_manager.js` (Multi-Account Switcher & Quota Monitor)
-Provides seamless multi-account profile management, live quota visibility, and hot-switching without repetitive OAuth browser logins.
-- **Dual UI Entry Points & Live Quota Monitor:** Injects `Select Saved Account` and `Login via Refresh Token` buttons onto the welcome/login screen, plus compact **Switch Account** and **Add Account `+`** icon buttons next to `Sign Out` in `Settings -> Account`. Account cards display cached **Gemini** and **Claude** remaining quota percentages instantly while refreshing asynchronously in the background (with a header refresh button).
-- **Profile Archiving & Hot-Swap:** Archives account credentials and metadata in `~/.gemini/.accounts/`. Switching accounts automatically updates `state.vscdb`, macOS Keychain entries, and standalone OAuth tokens on the fly, with built-in support for importing or refreshing accounts via Refresh Tokens (RT).
-- **External Configuration:** OAuth client credentials are kept strictly out of git. Simply run `python3 scripts/extract_oauth_clients.py` to auto-extract them, or create `oauth_clients.json` following `oauth_clients.example.json`.
-
 ### 16. `file_editor.js` & `antigravity_file_api.js` (In-Place File Editor)
 Turns Antigravity's read-only file preview drawer into a fully functional in-place code editor with zero external IDE dependencies.
 - **Trigger & Hotkeys:** Double-click anywhere in the file preview content to enter edit mode. Press `⌘S` (macOS) / `Ctrl + S` to save directly to disk via atomic Worker API calls and refresh the native view; press `Esc` to exit without changes.

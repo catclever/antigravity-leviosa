@@ -180,12 +180,6 @@ Google 决定在 5 月 20 日用一大堆更新来“赐福”我们：
 - **Subagent 隔离与一键清理：** 默认自动剥离后台 Subagent 与 CLI 自动化任务流，顶栏实时展示 `Subagents` 双轨统计数量，并提供一键清理操作（彻底抹除子代理 `.pb` 文件、数据库记录与 `brain` 运行痕迹）。
 - **智能降噪与 SPA 路由：** 自动过滤空白无内容的 `Untitled` 草稿，从未命名会话首句或 `/goal` 自动提炼语义化标题，借助 TanStack Router (`window.__TSR_ROUTER__.navigate`) 实现无需刷新页面的瞬时切流。
 
-### 15. `account_login_inject.js` & `account_manager.js` (多账号档案管理、配额监控与无缝切换)
-告别繁琐的 OAuth 浏览器跳转，实现真正的多账号凭证独立归档、实时额度透视与瞬时热切换。
-- **双重入口与实时配额监控：** 在欢迎/登录界面直接注入「选择已有账号」与「通过 Refresh Token 登录」按钮；在 `Settings -> Account` 面板的 `Sign Out` 旁注入极简纯图标的**切换账号（头像+双向箭头）**与**添加账号（+）**按钮。账号卡片即时展示缓存的 **Gemini** 与 **Claude** 分组剩余额度百分比，并在后台静默异步刷新（右上角支持一键手动刷新）。
-- **账号档案与热切换：** 账号凭证与元数据独立归档于 `~/.gemini/.accounts/`，切换时瞬时热更 `state.vscdb`、macOS Keychain 钥匙串与独立 OAuth Token，并原生支持导入与刷新 Refresh Token (RT)。
-- **外部化凭证安全隔离：** OAuth 客户端凭证与开源代码完全脱钩，不进入 git 追踪。只需在终端执行 `python3 scripts/extract_oauth_clients.py` 自动提取本机凭证，或参考 `oauth_clients.example.json` 自行配置。
-
 ### 16. `file_editor.js` & `antigravity_file_api.js` (右侧面板本地文件双击原地编辑)
 彻底打破 Antigravity 右侧抽屉“只能预览、不可编辑”的局限，无需打开外部 IDE 即可直接在原位修改并持久化本地文件。
 - **唤起与快捷键：** 在右侧文件内容区任意位置**双击**，即可秒级进入原地编辑模式；支持按 `⌘S`（macOS）/ `Ctrl + S` 通过底层 Worker 原子写入磁盘并触发原视图刷新，按 `Esc` 放弃修改并退出。

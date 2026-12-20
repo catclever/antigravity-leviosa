@@ -12,7 +12,7 @@ const PREFS_STORAGE_KEY = 'leviosa_model_search_prefs_v1';
 const MAX_PINNED = 8;
 const MAX_RECENT = 6;
 const MAX_RECENT_ROWS = 4;
-const QUOTA_CACHE_TTL_MS = 15000;
+const QUOTA_CACHE_TTL_MS = 30000;
 const QUOTA_RING_RADIUS = 13;
 const QUOTA_RING_CIRCUMFERENCE = 2 * Math.PI * QUOTA_RING_RADIUS;
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -3487,7 +3487,7 @@ export function initModelSearch() {
             renderQuotaSummary(quotaCache.summary);
             positionQuotaOverlay(trigger);
         }
-        fetchAndRenderQuota({ forceRefresh: true });
+        fetchAndRenderQuota({ forceRefresh: false });
     }
 
     function closeQuotaPanel({ restoreFocus = false } = {}) {
