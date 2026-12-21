@@ -180,14 +180,14 @@ Google 决定在 5 月 20 日用一大堆更新来“赐福”我们：
 - **Subagent 隔离与一键清理：** 默认自动剥离后台 Subagent 与 CLI 自动化任务流，顶栏实时展示 `Subagents` 双轨统计数量，并提供一键清理操作（彻底抹除子代理 `.pb` 文件、数据库记录与 `brain` 运行痕迹）。
 - **智能降噪与 SPA 路由：** 自动过滤空白无内容的 `Untitled` 草稿，从未命名会话首句或 `/goal` 自动提炼语义化标题，借助 TanStack Router (`window.__TSR_ROUTER__.navigate`) 实现无需刷新页面的瞬时切流。
 
-### 16. `file_editor.js` & `antigravity_file_api.js` (右侧面板本地文件双击原地编辑)
+### 15. `file_editor.js` & `antigravity_file_api.js` (右侧面板本地文件双击原地编辑)
 彻底打破 Antigravity 右侧抽屉“只能预览、不可编辑”的局限，无需打开外部 IDE 即可直接在原位修改并持久化本地文件。
 - **唤起与快捷键：** 在右侧文件内容区任意位置**双击**，即可秒级进入原地编辑模式；支持按 `⌘S`（macOS）/ `Ctrl + S` 通过底层 Worker 原子写入磁盘并触发原视图刷新，按 `Esc` 放弃修改并退出。
 - **超清无蒙层语法高亮：** 采用创新性图层倒置架构，高亮 `<pre>` 层置于顶层（`z-index: 2` 并穿透事件），透明打字层 `<textarea>` 沉入底层，根除了 Retina 屏亚像素反锯齿灰晕与叠影，呈现刀削般锐利的语法着色（支持 JS/TS、Python、JSON、Markdown、HTML、CSS、Shell、YAML 等）。
 - **专业行号与单行滚动：** 行号条严格采用 `white-space: pre` 与位数弹性自适应，绝不发生数字折行混叠；代码默认遵循专业 IDE 规范的单行横向滚动（`nowrap`），行号与代码行永久保持 1:1 精确水平对齐，并在底栏提供折行切换开关。
 - **纯图标顶栏与独立状态栏：** 顶栏操作彻底纯图标化（保存 💾、退出 ✕、JSON 格式化 ✨），提示与快捷键全部收纳至 hover 气泡；底部独立状态条清晰展示光标 `行 X, 列 Y`、字符总数、总行数、语言及编码格式。
 
-### 17. `project_permissions.js` & `project_permissions_api.js` (项目级独立权限控制与后台守护引擎)
+### 16. `project_permissions.js` & `project_permissions_api.js` (项目级独立权限控制与后台守护引擎)
 通过纯注入双引擎架构找回被官方砍掉的**项目级细粒度权限控制**：一方面解锁聊天底栏原生的会话级独立预设（`This Conversation`），另一方面在后台运行 ConnectRPC 自动审批守护协程，按项目精准隔离并自动放行多并发会话与 Subagent 的权限请求，绝不污染全局 `config.json`。
 - **入口与启用方法：** 点击顶栏项目名称正左侧的小盾牌图标（`🛡️`）即可呼出**项目权限快速面板**；也可进入 `Project Settings`（位于 `Skills` 上方）配置完整的项目级文件读写、网络访问、命令自动执行与沙盒策略。点击面板头部的开关（`已启用` / `未启用`）即可随时开启或暂停当前项目的权限接管。
 - **确认框同排伸缩授权（`Always in this project`）：** 通过纯 CSS 伪元素将冗长重复的原生确认按钮精简为清晰的三级语义（`Yes, allow this time` / `Yes, always allow in this conversation` / `Yes, always allow`）。当项目权限启用时，第 2 项（本会话）右侧会注入一枚低调的灰色盾牌按钮——点击后左侧选项平滑收折为快捷键小徽标（保持选中），右侧拉开为金色 `🛡️ Always in this project` 胶囊，再点 **Submit**（或按回车）即可放行并持久化写入当前项目白名单（点 `✕` 可随时收回）。
@@ -195,7 +195,7 @@ Google 决定在 5 月 20 日用一大堆更新来“赐福”我们：
 - **首层公共祖先智能合并（`🪄`）与屏蔽屏障：** 当同一动作下存在多条同源子路径规则时，点击规则区头部的魔术棒图标（`🪄`），系统会通过自底向上前缀树（Post-Order Trie）自动探测并在**第一个（最深）公共祖先目录**处停止合并（严防向上冒泡误合并至 `$HOME` 或 `/`），展开二次确认预览后即可一键收敛。若某目录不希望被合并，可点击单线屏蔽图标将其加入项目专属的**天花板屏障列表**（`rejectedMergeDirs`），后续不再合并至该层级且不会越级泄漏，随时可通过头部低调图标查看或恢复。
 - **顶栏轻提示与双端持久化：** 后台或前台命中项目规则自动放行时，顶栏小盾牌正下方会滑出极简三要素轻提示（`🛡️ 项目名` + 动作胶囊 + 目标路径）。所有配置通过 Worker 原子同步持久化至 `~/.gemini/config/projects/<id>.json` 与 `~/.gemini/antigravity/project_permissions.json`。
 
-### 18. `kitty_companion.js` & `antigravity_kitty_api.js` (KitiGravity 伴生终端联动)
+### 17. `kitty_companion.js` & `antigravity_kitty_api.js` (KitiGravity 伴生终端联动)
 基于 **Kitty 0.49+** 远程控制协议（自动发现 `/tmp/mykitty-*` Socket 并执行 `kitten @`）为每个项目维护专属的按需伴生终端，实现对话流划词与代码块的一键投递，全程 **100% 零触碰你日常使用的主力 Kitty 窗口**。
 - **前置依赖（未安装自动隐身）：** 本功能依赖本机已安装 [Kitty 终端](https://sw.kovidgoyal.net/kitty/)（`kitty` / `kitten`）。若系统未安装 Kitty，该模块会自动静默降级隐藏——伴生入口、划词 `🐱 Kitty` 按钮与代码块投递图标均不会渲染出现，不留任何无效按钮。
 - **独立伴生池与跨项目排他显隐：** 伴生 OS Window 自动注入 `agy_companion=1` 与项目专属标签。每次召唤或投递命令时，仅在伴生池内自动隐藏其他项目的伴生窗，并将当前项目伴生窗唤醒置顶（兼容伴生窗内手动 `⌘T` 新建 Tab 的整窗识别；按住 `⌥ Option` 点击顶栏 `Open in -> Kitty` 可一键收起隐藏）。
