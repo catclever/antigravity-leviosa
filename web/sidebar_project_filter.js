@@ -906,7 +906,33 @@ export function shouldBreakoutHiddenConvo(
     return false;
 }
 
+function readNumericFromMapOrObj(source, id) {
+    if (!source || !id) return undefined;
+    if (typeof source.get === 'function') {
+        return source.get(id);
+    }
+    if (typeof source === 'object' && Object.prototype.hasOwnProperty.call(source, id)) {
+        return source[id];
+    }
+    return undefined;
+}
+
 /**
+ * BUGFIX (Task #148 — Mixed 1-Line/2-Line Row Heights & Pre-Displacement Alignment):
+ * 1. Problem Fixed: `computeEmbeddedReflowLayout()` previously stepped both `origY` and
+ *    `currentTargetY` by a single scalar `rowHeight`, causing `+16px` gaps or `-16px` overlaps
+ *    whenever `48.9px` project rows and `32.9px` projectless rows were mixed, or when an
+ *    unmounted offscreen row above had a different height than `rowHeight`.
+ * 2. Resolution Method:
+ *    - Accept optional `rowHeightsById` and `domOrigYById` maps from `measureNativeLayoutMetrics()`.
+ *    - Resolve per-row `itemHeight` from `rowHeightsById` (valid range `(20, 120)`), falling back
+ *      to standard `rowHeight`, and anchor `origY` to `domOrigYById` when mounted.
+ *    - Before any hidden block or collected-hidden displacement occurs (`!seenReflowDisplacement`),
+ *      pin mounted visible rows to their native `domOrigY` (`shiftY = 0`) and sync
+ *      `currentTargetY = targetY + itemHeight`, eliminating drift against React's virtualizer.
+ * 3. Caveats: `rowHeightsById` and `domOrigYById` remain optional (default `null`) for full
+ *    backward compatibility with callers/tests that pass only scalar `rowHeight` and `convBaseY`.
+ *
  * Pure, deterministic layout planner for Native-Row-Preserving Embedded Reflow.
  * Walks global chronological sidebar conversations (matching React virtualizer data-index rank)
  * and computes exact slotY for embedded hidden-project blocks plus targetY/shiftY for
@@ -921,6 +947,8 @@ export function computeEmbeddedReflowLayout(
         currentUrlUuid = null,
         rowHeight: inputRowHeight = DEFAULT_ROW_HEIGHT,
         convBaseY: inputConvBaseY = DEFAULT_CONV_BASE_Y,
+        rowHeightsById = null,
+        domOrigYById = null,
         blockHeights = null,
         breakoutIds: inputBreakoutIds = null,
         nowMs = Date.now(),
@@ -1009,29 +1037,53 @@ export function computeEmbeddedReflowLayout(
     const visibleConvos = [];
     const firstSeenHiddenProjects = new Set();
 
+    let currentOrigY = convBaseY;
     let currentTargetY = convBaseY;
+    let seenReflowDisplacement = false;
+
+    const placeVisibleConvo = (convo, rank, origY, hasDomOrigY, itemHeight) => {
+        let targetY;
+        let shiftY;
+        if (!seenReflowDisplacement && hasDomOrigY) {
+            targetY = origY;
+            shiftY = 0;
+            currentTargetY = targetY + itemHeight;
+        } else {
+            targetY = currentTargetY;
+            shiftY = Math.round(targetY - origY);
+            currentTargetY += itemHeight;
+        }
+        targetYById.set(convo.id, targetY);
+        shiftById.set(convo.id, shiftY);
+        visibleConvos.push({ convo, rank, origY, targetY, shiftY });
+    };
 
     for (let rank = 0; rank < normalizedList.length; rank++) {
         const convo = normalizedList[rank];
-        const origY = convBaseY + rank * rowHeight;
+        const rawMeasuredH = readNumericFromMapOrObj(rowHeightsById, convo.id);
+        const itemHeight =
+            Number.isFinite(rawMeasuredH) && rawMeasuredH > 20 && rawMeasuredH < 120
+                ? rawMeasuredH
+                : rowHeight;
+        const rawDomOrigY = readNumericFromMapOrObj(domOrigYById, convo.id);
+        const hasDomOrigY = Number.isFinite(rawDomOrigY);
+        const origY = hasDomOrigY ? rawDomOrigY : currentOrigY;
         origYById.set(convo.id, origY);
+        currentOrigY = origY + itemHeight;
 
         if (collectedSet.has(convo.id)) {
-            if (activeUuid && convo.id === activeUuid) {
-                const targetY = currentTargetY;
-                const shiftY = Math.round(targetY - origY);
-                targetYById.set(convo.id, targetY);
-                shiftById.set(convo.id, shiftY);
-                visibleConvos.push({ convo, rank, origY, targetY, shiftY });
-                currentTargetY += rowHeight;
+            if ((activeUuid && convo.id === activeUuid) || convo.isRunning || breakoutInputSet.has(convo.id)) {
+                placeVisibleConvo(convo, rank, origY, hasDomOrigY, itemHeight);
             } else {
                 collectedHiddenIds.add(convo.id);
+                seenReflowDisplacement = true;
             }
             continue;
         }
 
         if (hiddenSet.has(convo.project) && !breakoutIdsOut.has(convo.id)) {
             hiddenWrapperIds.add(convo.id);
+            seenReflowDisplacement = true;
             if (!firstSeenHiddenProjects.has(convo.project)) {
                 firstSeenHiddenProjects.add(convo.project);
                 const projConvos = hiddenConvosByProject.get(convo.project) || [convo];
@@ -1060,12 +1112,7 @@ export function computeEmbeddedReflowLayout(
             continue;
         }
 
-        const targetY = currentTargetY;
-        const shiftY = Math.round(targetY - origY);
-        targetYById.set(convo.id, targetY);
-        shiftById.set(convo.id, shiftY);
-        visibleConvos.push({ convo, rank, origY, targetY, shiftY });
-        currentTargetY += rowHeight;
+        placeVisibleConvo(convo, rank, origY, hasDomOrigY, itemHeight);
     }
 
     return {
@@ -1208,27 +1255,34 @@ function findScrollContainer(listContainer) {
  * 3. Caveats: Whenever new layout-affecting structural changes occur (e.g. sidebar density toggle),
  *    reset `cachedLayoutMetrics = null` so the next sync re-measures fresh geometry.
  */
-function measureNativeLayoutMetrics(listContainer, headerOuter) {
-    const childCount = listContainer?.children ? listContainer.children.length : 0;
-    const headerTransform = headerOuter?.style?.transform || '';
-    if (
-        cachedLayoutMetrics &&
-        cachedLayoutMetrics.listContainer === listContainer &&
-        cachedLayoutMetrics.headerOuter === headerOuter &&
-        cachedLayoutMetrics.childCount === childCount &&
-        cachedLayoutMetrics.headerTransform === headerTransform
-    ) {
-        return {
-            rowHeight: cachedLayoutMetrics.rowHeight,
-            convBaseY: cachedLayoutMetrics.convBaseY,
-        };
-    }
-
-    let rowHeight = DEFAULT_ROW_HEIGHT;
-    let measuredRow = false;
+/**
+ * BUGFIX (Task #148 — Cold-Start Row Height Poisoning & Mid-Hydration Cache Guard):
+ * 1. Problem Fixed: `measureNativeLayoutMetrics()` previously returned on the first mounted
+ *    wrapper measuring `> 30 && < 80`. When a projectless `32.9px` row or pre-hydration row
+ *    appeared first, it froze `cachedLayoutMetrics.rowHeight = 32.9`, overlapping `48.9px` rows
+ *    by `15-16px`. It also returned only a scalar `rowHeight` and missed virtualizer recycling
+ *    when `childCount` and `headerTransform` stayed constant.
+ * 2. Resolution Method:
+ *    - Build a zero-reflow `mountedSignature` across eligible wrappers after `headerOuter`
+ *      (`uuid`, `data-index`, `style.transform`, `data-subtext` presence) to validate cache hits
+ *      without triggering `getBoundingClientRect()` on steady state.
+ *    - Measure all eligible mounted wrappers in a single pass, collecting `rowHeightsById` and
+ *      `domOrigYById`, while restricting scalar `rowHeight` selection to `[42, 80)` with
+ *      `DEFAULT_ROW_HEIGHT` (`49`) fallback.
+ *    - Guard against mid-hydration caching: do not freeze `cachedLayoutMetrics` if any mounted
+ *      row with non-empty `data-subtext` measures `< 42`, or if `rowCount > 0` with no `[42, 80)`
+ *      row measured yet.
+ * 3. Caveats: Whenever new layout-affecting structural changes occur (e.g. sidebar density toggle),
+ *    reset `cachedLayoutMetrics = null` so the next sync re-measures fresh geometry.
+ */
+export function measureNativeLayoutMetrics(listContainer, headerOuter) {
     const children = Array.from(listContainer?.children || []);
+    const childCount = children.length;
+    const headerTransform = headerOuter?.style?.transform || '';
     const convDomIdx = children.indexOf(headerOuter);
 
+    let mountedSignature = '';
+    const eligibleChildren = [];
     for (let idx = 0; idx < children.length; idx++) {
         const child = children[idx];
         if (!child || child.id === HIDDEN_PROJ_LAYER_ID || child.id === FILTERED_LIST_ID || child.id === EMBEDDED_LIST_ID) {
@@ -1247,19 +1301,65 @@ function measureNativeLayoutMetrics(listContainer, headerOuter) {
             rowEl &&
             rowEl.getAttribute?.('data-leviosa-collected') === 'true' &&
             rowEl.getAttribute?.('data-selected') !== 'true' &&
-            rowEl.getAttribute?.('data-leviosa-collection-active') !== 'true'
+            rowEl.getAttribute?.('data-leviosa-collection-active') !== 'true' &&
+            rowEl.getAttribute?.('data-leviosa-collection-running') !== 'true'
         ) {
             continue;
         }
 
+        const dataIndexAttr = child.getAttribute?.('data-index') ?? '';
+        const childTransform = child.style?.transform || '';
+        const subtextAttr = (rowEl || child).getAttribute?.('data-subtext') || '';
+        mountedSignature += `${uuid}:${dataIndexAttr}:${childTransform}:${subtextAttr.trim() ? 1 : 0}|`;
+        eligibleChildren.push({ child, uuid, childTransform, subtextAttr });
+    }
+
+    if (
+        cachedLayoutMetrics &&
+        cachedLayoutMetrics.listContainer === listContainer &&
+        cachedLayoutMetrics.headerOuter === headerOuter &&
+        cachedLayoutMetrics.childCount === childCount &&
+        cachedLayoutMetrics.headerTransform === headerTransform &&
+        cachedLayoutMetrics.mountedSignature === mountedSignature
+    ) {
+        return {
+            rowHeight: cachedLayoutMetrics.rowHeight,
+            convBaseY: cachedLayoutMetrics.convBaseY,
+            rowHeightsById: cachedLayoutMetrics.rowHeightsById,
+            domOrigYById: cachedLayoutMetrics.domOrigYById,
+        };
+    }
+
+    let rowHeight = DEFAULT_ROW_HEIGHT;
+    let hasStandardRowHeight = false;
+    let hasSubtextRowTooShort = false;
+    let measuredCount = 0;
+    const rowHeightsById = new Map();
+    const domOrigYById = new Map();
+
+    for (const { child, uuid, childTransform, subtextAttr } of eligibleChildren) {
+        const domOrigY = parseTranslateY(childTransform);
+        if (domOrigY !== null) {
+            domOrigYById.set(uuid, domOrigY);
+        }
+
         const rect = typeof child.getBoundingClientRect === 'function' ? child.getBoundingClientRect() : null;
         const measured = (rect && rect.height > 0 ? rect.height : 0) || Number(child.offsetHeight) || 0;
-        if (measured > 30 && measured < 80) {
-            rowHeight = measured;
-            measuredRow = true;
-            break;
+        if (measured > 20 && measured < 120) {
+            measuredCount++;
+            rowHeightsById.set(uuid, measured);
+            if (!hasStandardRowHeight && measured >= 42 && measured < 80) {
+                rowHeight = measured;
+                hasStandardRowHeight = true;
+            }
+            if (subtextAttr && subtextAttr.trim() !== '' && measured < 42) {
+                hasSubtextRowTooShort = true;
+            }
         }
     }
+
+    const rowCount = eligibleChildren.length;
+    const isMidHydration = hasSubtextRowTooShort || (rowCount > 0 && !hasStandardRowHeight);
 
     const headerY = parseTranslateY(headerOuter?.style?.transform);
     const headerRect =
@@ -1271,18 +1371,21 @@ function measureNativeLayoutMetrics(listContainer, headerOuter) {
     const convBaseY =
         headerY !== null && headerHeight > 0 ? headerY + headerHeight : DEFAULT_CONV_BASE_Y;
 
-    if (measuredRow || headerHeight > 0) {
+    if ((measuredCount > 0 || headerHeight > 0) && !isMidHydration) {
         cachedLayoutMetrics = {
             listContainer,
             headerOuter,
             childCount,
             headerTransform,
+            mountedSignature,
             rowHeight,
             convBaseY,
+            rowHeightsById,
+            domOrigYById,
         };
     }
 
-    return { rowHeight, convBaseY };
+    return { rowHeight, convBaseY, rowHeightsById, domOrigYById };
 }
 
 const SIDEBAR_FILTER_CSS = `
@@ -3620,7 +3723,7 @@ export function syncSidebarFilterState(
     if (!overrideCollectedIds) {
         const domCollectedRows =
             listContainer.querySelectorAll?.(
-                '[data-testid="conversation-row-sidebar"][data-leviosa-collected="true"]:not([data-selected="true"]):not([data-leviosa-collection-active="true"])'
+                '[data-testid="conversation-row-sidebar"][data-leviosa-collected="true"]:not([data-selected="true"]):not([data-leviosa-collection-active="true"]):not([data-leviosa-collection-running="true"])'
             ) || [];
         for (const row of domCollectedRows) {
             const wrapper = row.closest?.('div[data-index], [data-sidebar-row-id]');
@@ -3671,7 +3774,7 @@ export function syncSidebarFilterState(
     }
     timelineConvos = reconciled.convos;
 
-    const { rowHeight, convBaseY } = measureNativeLayoutMetrics(listContainer, headerOuter);
+    const { rowHeight, convBaseY, rowHeightsById, domOrigYById } = measureNativeLayoutMetrics(listContainer, headerOuter);
 
     // Drop stale measured heights for collapsed projects or changed child counts
     const blockHeightsInput = new Map();
@@ -3687,7 +3790,12 @@ export function syncSidebarFilterState(
     if (!overrideBreakoutIds) {
         for (const convo of timelineConvos) {
             if (!convo || !convo.id) continue;
-            if (effectiveCollectedIds.has(convo.id)) continue;
+            if (effectiveCollectedIds.has(convo.id)) {
+                if (convo.isRunning) {
+                    sessionBreakoutIds.add(convo.id);
+                }
+                continue;
+            }
             if (!effectiveHiddenSet.has(convo.project)) continue;
             if (convo.isRunning || (normalizedActiveUuid && convo.id === normalizedActiveUuid)) {
                 sessionBreakoutIds.add(convo.id);
@@ -3696,7 +3804,21 @@ export function syncSidebarFilterState(
     }
     const effectiveBreakoutIds = overrideBreakoutIds
         ? normalizeIdSet(overrideBreakoutIds)
-        : sessionBreakoutIds;
+        : (() => {
+              const merged = new Set(sessionBreakoutIds);
+              if (typeof window !== 'undefined') {
+                  try {
+                      const extRunning = window.leviosaCollectionPanelApi?.getSessionRunningCollectedIds?.();
+                      if (extRunning && typeof extRunning[Symbol.iterator] === 'function') {
+                          for (const rawId of extRunning) {
+                              const id = normalizeConvoId(rawId);
+                              if (id) merged.add(id);
+                          }
+                      }
+                  } catch (_err) {}
+              }
+              return merged;
+          })();
     const effectiveNowMs = Number.isFinite(overrideNowMs) ? overrideNowMs : Date.now();
 
     let layout = computeEmbeddedReflowLayout(timelineConvos, {
@@ -3706,6 +3828,8 @@ export function syncSidebarFilterState(
         currentUrlUuid,
         rowHeight,
         convBaseY,
+        rowHeightsById,
+        domOrigYById,
         blockHeights: blockHeightsInput,
         breakoutIds: effectiveBreakoutIds,
         nowMs: effectiveNowMs,
@@ -3737,6 +3861,8 @@ export function syncSidebarFilterState(
             currentUrlUuid,
             rowHeight,
             convBaseY,
+            rowHeightsById,
+            domOrigYById,
             blockHeights: blockHeightsInput,
             breakoutIds: effectiveBreakoutIds,
             nowMs: effectiveNowMs,
@@ -3929,6 +4055,8 @@ export function syncSidebarFilterState(
                 currentUrlUuid,
                 rowHeight,
                 convBaseY,
+                rowHeightsById,
+                domOrigYById,
                 blockHeights: blockHeightsInput,
                 breakoutIds: effectiveBreakoutIds,
                 nowMs: effectiveNowMs,
@@ -4123,6 +4251,12 @@ export function ensureReduxSubscription(
                 sidebar: nextSidebar,
             };
 
+            if (typeof window !== 'undefined') {
+                try {
+                    window.leviosaCollectionPanelApi?.syncSidebarRowsVisibility?.();
+                } catch (_err) {}
+            }
+
             if (typeof onRelevantChange === 'function') {
                 onRelevantChange();
             }
@@ -4137,6 +4271,11 @@ function syncAll(doc = typeof document !== 'undefined' ? document : null) {
     ensureStyles(doc);
     ensureFilterTriggerButton(doc, { activeProject: selectedProject });
     ensureReduxSubscription(doc, () => scheduleSync(doc));
+    if (typeof window !== 'undefined') {
+        try {
+            window.leviosaCollectionPanelApi?.syncSidebarRowsVisibility?.();
+        } catch (_err) {}
+    }
     syncSidebarFilterState(doc);
 }
 
@@ -4278,7 +4417,13 @@ export function initSidebarProjectFilter() {
             childList: true,
             subtree: true,
             attributes: true,
-            attributeFilter: ['data-index', 'data-sidebar-row-id', 'data-leviosa-collected', 'data-selected'],
+            attributeFilter: [
+                'data-index',
+                'data-sidebar-row-id',
+                'data-leviosa-collected',
+                'data-leviosa-collection-running',
+                'data-selected',
+            ],
         });
     }
 

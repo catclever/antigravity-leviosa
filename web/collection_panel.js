@@ -56,6 +56,10 @@ let activeTagPopoverUuid = null;
 
 let collectionsState = createEmptyCollectionsState();
 let favoritesSet = new Set();
+// Pure in-memory session latch for collected conversations observed running;
+// intentionally never persisted so a page reload naturally re-hides finished items.
+const sessionRunningCollectedIds = new Set();
+const autoExpandedPinnedForIds = new Set();
 
 function normalizeFavoriteTag(rawTag) {
     if (typeof rawTag !== 'string') return '';
@@ -214,6 +218,10 @@ export function getCollectedIdsSet() {
     return new Set(favoritesSet);
 }
 
+export function getSessionRunningCollectedIds() {
+    return new Set(sessionRunningCollectedIds);
+}
+
 export function getVisibleCollectionCount() {
     let count = 0;
     for (const fav of collectionsState.favorites) {
@@ -228,6 +236,8 @@ export function _resetCollectionStateForTesting() {
     closeTagPopover();
     collectionsState = createEmptyCollectionsState();
     favoritesSet = new Set();
+    sessionRunningCollectedIds.clear();
+    autoExpandedPinnedForIds.clear();
     mutationSeq = 0;
     hydrationPromise = null;
     listFetchSeq = 0;
@@ -377,12 +387,69 @@ export function reconcileActivatedVisibility() {
     }
 }
 
+function readReduxTrajectorySummaries(firstRow = null) {
+    let store = null;
+    try {
+        if (typeof window !== 'undefined' && typeof window.leviosaSidebarProjectFilterApi?.resolveReduxStore === 'function') {
+            store = window.leviosaSidebarProjectFilterApi.resolveReduxStore(document);
+        }
+    } catch (_err) {}
+    if (!store && firstRow) {
+        try {
+            store = findReduxStore(firstRow);
+        } catch (_err) {}
+    }
+    if (!store || typeof store.getState !== 'function') {
+        return null;
+    }
+    try {
+        const state = store.getState();
+        const traj = state && typeof state === 'object' ? state.trajectorySummaries : null;
+        if (!traj || typeof traj !== 'object') return null;
+        return {
+            summaries: traj.summaries && typeof traj.summaries === 'object' ? traj.summaries : null,
+            externalSummaries: traj.externalSummaries && typeof traj.externalSummaries === 'object' ? traj.externalSummaries : null,
+        };
+    } catch (_err) {
+        return null;
+    }
+}
+
+function isCollectedRowRunning(row, uuid, reduxSums) {
+    if (row && typeof row.querySelector === 'function') {
+        if (row.querySelector('[data-testid="status-loading-spinner"]')) {
+            return true;
+        }
+    }
+    if (!uuid || !reduxSums) return false;
+    const sum = reduxSums.summaries?.[uuid] || reduxSums.externalSummaries?.[uuid];
+    if (!sum || typeof sum !== 'object') return false;
+    return (
+        sum.status === 'CASCADE_RUN_STATUS_RUNNING' ||
+        Boolean(sum.notFullyIdle) ||
+        Boolean(sum.hasRunningSubagents) ||
+        Number(sum.waitingSteps) > 0
+    );
+}
+
 export function syncSidebarRowsVisibility() {
     if (typeof document === 'undefined') return;
 
     reconcileActivatedVisibility();
 
     const rows = document.querySelectorAll(SIDEBAR_ROW_SELECTOR);
+    const reduxSums = (rows.length > 0 || favoritesSet.size > 0)
+        ? readReduxTrajectorySummaries(rows.length > 0 ? rows[0] : null)
+        : null;
+
+    if (reduxSums) {
+        for (const favUuid of favoritesSet) {
+            if (!sessionRunningCollectedIds.has(favUuid) && isCollectedRowRunning(null, favUuid, reduxSums)) {
+                sessionRunningCollectedIds.add(favUuid);
+            }
+        }
+    }
+
     for (const row of rows) {
         const uuid = normalizeUuid(extractCascadeIdFromRow(row));
         const isCollected = Boolean(uuid && favoritesSet.has(uuid));
@@ -390,6 +457,16 @@ export function syncSidebarRowsVisibility() {
         if (isCollected) {
             if (row.getAttribute('data-leviosa-collected') !== 'true') {
                 row.setAttribute('data-leviosa-collected', 'true');
+            }
+            if (isCollectedRowRunning(row, uuid, reduxSums)) {
+                sessionRunningCollectedIds.add(uuid);
+            }
+            if (sessionRunningCollectedIds.has(uuid)) {
+                if (row.getAttribute('data-leviosa-collection-running') !== 'true') {
+                    row.setAttribute('data-leviosa-collection-running', 'true');
+                }
+            } else if (row.hasAttribute('data-leviosa-collection-running')) {
+                row.removeAttribute('data-leviosa-collection-running');
             }
             if (activatedFromPanelUuid && uuid === activatedFromPanelUuid) {
                 if (row.getAttribute('data-leviosa-collection-active') !== 'true') {
@@ -399,11 +476,51 @@ export function syncSidebarRowsVisibility() {
                 row.removeAttribute('data-leviosa-collection-active');
             }
         } else {
+            if (uuid) {
+                sessionRunningCollectedIds.delete(uuid);
+                autoExpandedPinnedForIds.delete(uuid);
+            }
             if (row.hasAttribute('data-leviosa-collected')) {
                 row.removeAttribute('data-leviosa-collected');
             }
+            if (row.hasAttribute('data-leviosa-collection-running')) {
+                row.removeAttribute('data-leviosa-collection-running');
+            }
             if (row.hasAttribute('data-leviosa-collection-active')) {
                 row.removeAttribute('data-leviosa-collection-active');
+            }
+        }
+    }
+
+    if (sessionRunningCollectedIds.size > 0) {
+        const pinnedSnapshotIds = Array.isArray(collectionsState.pinnedSnapshot?.ids)
+            ? collectionsState.pinnedSnapshot.ids
+            : [];
+        const newPinnedRunningIds = [];
+        for (const runUuid of sessionRunningCollectedIds) {
+            if (autoExpandedPinnedForIds.has(runUuid)) continue;
+            const sum = (reduxSums?.summaries && reduxSums.summaries[runUuid])
+                || (reduxSums?.externalSummaries && reduxSums.externalSummaries[runUuid]);
+            const isPinnedRunning = Boolean(
+                sum?.annotations?.pinned === true || pinnedSnapshotIds.includes(runUuid)
+            );
+            if (isPinnedRunning) {
+                newPinnedRunningIds.push(runUuid);
+            }
+        }
+        if (newPinnedRunningIds.length > 0) {
+            const pinnedExpandBtn = document.querySelector?.('[data-testid="pinned-section-header"] button[aria-expanded="false"]');
+            if (pinnedExpandBtn && typeof pinnedExpandBtn.click === 'function') {
+                for (const runUuid of newPinnedRunningIds) {
+                    autoExpandedPinnedForIds.add(runUuid);
+                }
+                try {
+                    pinnedExpandBtn.click();
+                } catch (_err) {}
+            } else if (document.querySelector?.('[data-testid="pinned-section-header"] button[aria-expanded="true"]')) {
+                for (const runUuid of newPinnedRunningIds) {
+                    autoExpandedPinnedForIds.add(runUuid);
+                }
             }
         }
     }
@@ -885,6 +1002,8 @@ export async function uncollectConversation(rawUuid, options = {}) {
         activatedFromPanelUuid = null;
         activationConfirmed = false;
     }
+    sessionRunningCollectedIds.delete(uuid);
+    autoExpandedPinnedForIds.delete(uuid);
 
     const nextFavorites = collectionsState.favorites.filter(item => item.id !== uuid);
     enrichedItems = enrichedItems.filter(item => item.id !== uuid);
@@ -1167,7 +1286,7 @@ export function activateConversationFromPanel(rawUuid) {
 }
 
 const COLLECTION_PANEL_CSS = `
-        [data-testid="conversation-row-sidebar"][data-leviosa-collected="true"]:not([data-selected="true"]):not([data-leviosa-collection-active="true"]) {
+        [data-testid="conversation-row-sidebar"][data-leviosa-collected="true"]:not([data-selected="true"]):not([data-leviosa-collection-active="true"]):not([data-leviosa-collection-running="true"]) {
             display: none !important;
         }
 
@@ -2659,6 +2778,8 @@ export function initCollectionPanel() {
             toggleCollectionPanel,
             syncPinnedToBackend,
             getCollectedIdsSet,
+            getSessionRunningCollectedIds,
+            syncSidebarRowsVisibility,
             getVisibleCollectionCount,
             collectConversation,
             uncollectConversation,
