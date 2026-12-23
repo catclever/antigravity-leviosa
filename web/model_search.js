@@ -1690,13 +1690,100 @@ export function togglePinPref(prefs, entryKey) {
     const key = String(entryKey || '').trim();
     if (!key) return current;
     const exists = current.pinned.includes(key);
+    // Append new pins to the end; when already at MAX_PINNED, evict the oldest (first) entry.
     const nextPinned = exists
         ? current.pinned.filter((k) => k !== key)
-        : [key, ...current.pinned.filter((k) => k !== key)].slice(0, MAX_PINNED);
+        : [...current.pinned.filter((k) => k !== key), key].slice(-MAX_PINNED);
     return {
         pinned: nextPinned,
         recent: current.recent,
     };
+}
+
+/**
+ * Reorder a pinned entry relative to another pinned entry by key.
+ * Using key-relative insertion preserves any pinned keys that are temporarily
+ * absent from the live catalog.
+ */
+export function reorderPinPref(prefs, fromKey, toKey, position = 'before') {
+    const current = normalizePrefs(prefs);
+    const src = String(fromKey || '').trim();
+    const dst = String(toKey || '').trim();
+    if (!src || !dst || src === dst) {
+        return { pinned: current.pinned, recent: current.recent };
+    }
+    if (!current.pinned.includes(src) || !current.pinned.includes(dst)) {
+        return { pinned: current.pinned, recent: current.recent };
+    }
+    const nextPinned = current.pinned.filter((k) => k !== src);
+    const targetIdx = nextPinned.indexOf(dst);
+    if (targetIdx < 0) {
+        return { pinned: current.pinned, recent: current.recent };
+    }
+    const insertIdx = position === 'after' ? targetIdx + 1 : targetIdx;
+    nextPinned.splice(insertIdx, 0, src);
+    return {
+        pinned: nextPinned,
+        recent: current.recent,
+    };
+}
+
+/**
+ * Bug Fix Documentation (model_search_pin_reorder_151):
+ * 1. Problem: In live downward dragging, `onPinDragPointerMove` applied
+ *    `translateY(...)` to the dragged row BEFORE calling `getBoundingClientRect()`
+ *    on all candidates. Because the dragged row appears earlier in DOM order
+ *    when dragging downward and its transformed rect sat under `e.clientY`,
+ *    hit-testing matched `fromKey` first, broke out of the loop, and cleared
+ *    the drop indicator (upward dragging only worked because targets appeared earlier).
+ * 2. Resolution: Snapshot untransformed plain `{ top, bottom, height }` rects once
+ *    on drag activation (prior to any transform) and resolve drop targets through
+ *    this pure helper, which excludes `fromKey` from hit-test candidates so self-overlap
+ *    can never shadow real target rows.
+ * 3. Caveat: Never re-read live transformed rects of the dragged element during
+ *    pointermove hit-testing; keep `resolvePinDropTarget` paired with `reorderPinPref`
+ *    to filter out visual no-op adjacent slots.
+ */
+export function resolvePinDropTarget(measuredRects, fromKey, clientY) {
+    if (!Array.isArray(measuredRects) || measuredRects.length < 2) return null;
+    if (typeof clientY !== 'number' || Number.isNaN(clientY)) return null;
+    const src = String(fromKey || '').trim();
+    const otherRects = measuredRects.filter(
+        (item) => item && item.key && item.key !== src && item.rect &&
+            typeof item.rect.top === 'number' && typeof item.rect.bottom === 'number'
+    );
+    if (otherRects.length === 0) return null;
+
+    const first = otherRects[0];
+    const last = otherRects[otherRects.length - 1];
+    if (clientY < first.rect.top) {
+        return { item: first, key: first.key, position: 'before' };
+    }
+    if (clientY > last.rect.bottom) {
+        return { item: last, key: last.key, position: 'after' };
+    }
+
+    let matched = null;
+    let position = 'before';
+    let bestDist = Infinity;
+    for (const item of otherRects) {
+        const { rect } = item;
+        const height = typeof rect.height === 'number' ? rect.height : (rect.bottom - rect.top);
+        const mid = rect.top + height / 2;
+        if (clientY >= rect.top && clientY <= rect.bottom) {
+            matched = item;
+            position = clientY < mid ? 'before' : 'after';
+            break;
+        }
+        const dist = Math.abs(clientY - mid);
+        if (dist < bestDist) {
+            bestDist = dist;
+            matched = item;
+            position = clientY < mid ? 'before' : 'after';
+        }
+    }
+
+    return matched ? { item: matched, key: matched.key, position } : null;
 }
 
 export function recordRecentPref(prefs, entryKey) {
@@ -1957,6 +2044,28 @@ function createRefreshIconSvg(size = 13, className = '') {
         { tag: 'path', attrs: { d: 'M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8' } },
         { tag: 'path', attrs: { d: 'M21 3v5h-5' } },
     ]);
+}
+
+function createGripDotsSvg() {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('width', '10');
+    svg.setAttribute('height', '12');
+    svg.setAttribute('viewBox', '0 0 10 12');
+    svg.setAttribute('fill', 'currentColor');
+    svg.setAttribute('aria-hidden', 'true');
+    const coords = [
+        [3, 2.5], [7, 2.5],
+        [3, 6], [7, 6],
+        [3, 9.5], [7, 9.5],
+    ];
+    for (const [cx, cy] of coords) {
+        const dot = document.createElementNS(SVG_NS, 'circle');
+        dot.setAttribute('cx', String(cx));
+        dot.setAttribute('cy', String(cy));
+        dot.setAttribute('r', '1.05');
+        svg.appendChild(dot);
+    }
+    return svg;
 }
 
 function createCloseIconSvg(size = 14, className = '') {
@@ -2441,6 +2550,64 @@ function buildStylesheetText() {
         #${OVERLAY_ID} button.lms-pin-btn[data-pinned="true"] {
             color: #fbbf24 !important;
         }
+        #${OVERLAY_ID} .lms-section[data-pin-dragging="true"] {
+            cursor: grabbing !important;
+            user-select: none !important;
+        }
+        #${OVERLAY_ID} button.lms-drag-handle {
+            width: 12px !important;
+            height: 18px !important;
+            padding: 0 !important;
+            margin-left: -2px !important;
+            flex-shrink: 0 !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            border: none !important;
+            border-radius: 3px !important;
+            background: transparent !important;
+            background-color: transparent !important;
+            box-shadow: none !important;
+            backdrop-filter: none !important;
+            color: rgba(148, 163, 184, 0.78) !important;
+            opacity: 0.16 !important;
+            cursor: grab !important;
+            touch-action: none !important;
+            transition: opacity 0.12s ease, color 0.12s ease, background-color 0.12s ease !important;
+        }
+        #${OVERLAY_ID} .lms-row:hover button.lms-drag-handle {
+            opacity: 0.85 !important;
+            color: rgba(203, 213, 225, 0.90) !important;
+        }
+        #${OVERLAY_ID} button.lms-drag-handle:hover {
+            opacity: 1 !important;
+            color: #f8fafc !important;
+            background: rgba(255, 255, 255, 0.10) !important;
+            background-color: rgba(255, 255, 255, 0.10) !important;
+        }
+        #${OVERLAY_ID} .lms-row.lms-row-dragging {
+            opacity: 0.78 !important;
+            background: rgba(56, 189, 248, 0.12) !important;
+            background-color: rgba(56, 189, 248, 0.12) !important;
+            border-color: rgba(56, 189, 248, 0.36) !important;
+            position: relative !important;
+            z-index: 4 !important;
+            pointer-events: none !important;
+        }
+        #${OVERLAY_ID} .lms-row.lms-row-dragging button.lms-drag-handle {
+            opacity: 1 !important;
+            color: #38bdf8 !important;
+            cursor: grabbing !important;
+        }
+        #${OVERLAY_ID} .lms-section[data-pin-dragging="true"] button.lms-drag-handle {
+            cursor: grabbing !important;
+        }
+        #${OVERLAY_ID} .lms-row.lms-drop-before {
+            box-shadow: inset 0 2px 0 0 rgba(56, 189, 248, 0.95) !important;
+        }
+        #${OVERLAY_ID} .lms-row.lms-drop-after {
+            box-shadow: inset 0 -2px 0 0 rgba(56, 189, 248, 0.95) !important;
+        }
         #${OVERLAY_ID} .lms-row-name {
             color: #f1f5f9 !important;
             font-size: 12px !important;
@@ -2906,6 +3073,11 @@ export function initModelSearch() {
     let navItems = [];
     let focusedRowIdx = -1;
     let focusedPillIdx = 0;
+
+    // Pointer-based pin reorder state (scoped to「常用模型」section)
+    const PIN_DRAG_THRESHOLD_PX = 3;
+    let activePinDrag = null;
+    let suppressRowClickUntil = 0;
 
     // Quota window state
     let quotaBtnEl = null;
@@ -3559,11 +3731,212 @@ export function initModelSearch() {
         }
     }
 
+    function areStringArraysEqual(a, b) {
+        if (!Array.isArray(a) || !Array.isArray(b)) return false;
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+            if (a[i] !== b[i]) return false;
+        }
+        return true;
+    }
+
+    function isCatalogRowPinned(row, pinnedSet) {
+        if (!row || !pinnedSet || pinnedSet.size === 0) return false;
+        if (row.defaultEntry && pinnedSet.has(row.defaultEntry.key)) return true;
+        if (row.isMultiEffort && Array.isArray(row.pills)) {
+            return row.pills.some((p) => pinnedSet.has(p.key));
+        }
+        return false;
+    }
+
     function handleTogglePin(entryKey) {
         prefsMutationSeq++;
         prefs = savePrefs(togglePinPref(prefs, entryKey));
         saveRemotePrefs(prefs).catch(() => {});
         renderBody({ preserveScroll: true });
+    }
+
+    function handleReorderPin(fromKey, toKey, position) {
+        const nextPrefs = reorderPinPref(prefs, fromKey, toKey, position);
+        if (areStringArraysEqual(nextPrefs.pinned, prefs.pinned)) return false;
+        prefsMutationSeq++;
+        prefs = savePrefs(nextPrefs);
+        saveRemotePrefs(prefs).catch(() => {});
+        renderBody({ preserveScroll: true });
+        return true;
+    }
+
+    function clearPinDragDropTarget(drag) {
+        if (!drag) return;
+        if (drag.targetRowEl) {
+            drag.targetRowEl.classList.remove('lms-drop-before', 'lms-drop-after');
+            drag.targetRowEl = null;
+        }
+        drag.targetKey = null;
+        drag.position = null;
+    }
+
+    function clearPinDragVisuals(drag) {
+        if (!drag) return;
+        clearPinDragDropTarget(drag);
+        if (drag.sourceRowEl) {
+            drag.sourceRowEl.classList.remove('lms-row-dragging');
+            drag.sourceRowEl.style.transform = '';
+        }
+        if (drag.containerEl) {
+            drag.containerEl.removeAttribute('data-pin-dragging');
+        }
+        if (Array.isArray(drag.candidates)) {
+            for (const cand of drag.candidates) {
+                if (cand.el) {
+                    cand.el.classList.remove('lms-drop-before', 'lms-drop-after');
+                }
+            }
+        }
+    }
+
+    function onPinDragPointerMove(e) {
+        const drag = activePinDrag;
+        if (!drag || e.pointerId !== drag.pointerId) return;
+        const deltaY = e.clientY - drag.startY;
+        if (!drag.activated) {
+            if (Math.abs(deltaY) < PIN_DRAG_THRESHOLD_PX) return;
+            drag.activated = true;
+            // Snapshot untransformed container/row rects ONCE before applying translateY
+            const containerRect = drag.containerEl.getBoundingClientRect();
+            const sourceRect = drag.sourceRowEl.getBoundingClientRect();
+            drag.minDeltaY = containerRect.top - sourceRect.top;
+            drag.maxDeltaY = containerRect.bottom - sourceRect.bottom;
+            drag.initialScrollTop = drag.scrollEl ? drag.scrollEl.scrollTop : 0;
+            drag.initialRects = drag.candidates.map((cand) => {
+                const r = cand.el.getBoundingClientRect();
+                return {
+                    key: cand.key,
+                    el: cand.el,
+                    rect: { top: r.top, bottom: r.bottom, height: r.height },
+                };
+            });
+            drag.sourceRowEl.classList.add('lms-row-dragging');
+            drag.containerEl.setAttribute('data-pin-dragging', 'true');
+        }
+
+        const scrollDelta = drag.scrollEl ? (drag.scrollEl.scrollTop - drag.initialScrollTop) : 0;
+        const clampedDelta = Math.max(drag.minDeltaY, Math.min(drag.maxDeltaY, deltaY + scrollDelta));
+        drag.sourceRowEl.style.transform = `translateY(${clampedDelta}px)`;
+
+        // Use snapshotted untransformed rects adjusted for scroll offset (immune to translateY & zero reflow)
+        const target = resolvePinDropTarget(drag.initialRects, drag.fromKey, e.clientY + scrollDelta);
+        if (!target || !target.item) {
+            clearPinDragDropTarget(drag);
+            return;
+        }
+
+        const matched = target.item;
+        const position = target.position;
+        const preview = reorderPinPref(prefs, drag.fromKey, matched.key, position);
+        if (areStringArraysEqual(preview.pinned, prefs.pinned)) {
+            clearPinDragDropTarget(drag);
+            return;
+        }
+
+        if (drag.targetRowEl !== matched.el || drag.position !== position) {
+            clearPinDragDropTarget(drag);
+            drag.targetRowEl = matched.el;
+            drag.targetKey = matched.key;
+            drag.position = position;
+            matched.el.classList.add(position === 'after' ? 'lms-drop-after' : 'lms-drop-before');
+        }
+    }
+
+    function cancelPinDrag() {
+        const drag = activePinDrag;
+        if (!drag) return;
+        window.removeEventListener('pointermove', onPinDragPointerMove, true);
+        window.removeEventListener('pointerup', onPinDragPointerUp, true);
+        window.removeEventListener('pointercancel', onPinDragPointerCancel, true);
+        clearPinDragVisuals(drag);
+        activePinDrag = null;
+    }
+
+    function onPinDragPointerCancel(e) {
+        if (!activePinDrag) return;
+        if (e && typeof e.pointerId === 'number' && e.pointerId !== activePinDrag.pointerId) return;
+        cancelPinDrag();
+    }
+
+    function onPinDragPointerUp(e) {
+        const drag = activePinDrag;
+        if (!drag || e.pointerId !== drag.pointerId) return;
+        const { fromKey, targetKey, position, activated } = drag;
+        cancelPinDrag();
+        if (activated) {
+            suppressRowClickUntil = Date.now() + 120;
+            e.preventDefault();
+            e.stopPropagation();
+            if (targetKey && position) {
+                handleReorderPin(fromKey, targetKey, position);
+            }
+        }
+    }
+
+    function startPinDrag(e, rowEl, fromKey) {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (activePinDrag) {
+            cancelPinDrag();
+        }
+        const containerEl = rowEl.closest('.lms-section');
+        if (!containerEl) return;
+        const candidateEls = Array.from(containerEl.querySelectorAll('[data-pin-drag-key]'));
+        if (candidateEls.length < 2) return;
+        const candidates = candidateEls
+            .map((el) => ({ key: el.dataset.pinDragKey || '', el }))
+            .filter((item) => Boolean(item.key));
+        if (candidates.length < 2) return;
+
+        activePinDrag = {
+            pointerId: e.pointerId,
+            fromKey,
+            sourceRowEl: rowEl,
+            containerEl,
+            scrollEl: containerEl.closest('.lms-body'),
+            startY: e.clientY,
+            minDeltaY: -240,
+            maxDeltaY: 240,
+            initialScrollTop: 0,
+            initialRects: null,
+            activated: false,
+            targetKey: null,
+            position: null,
+            targetRowEl: null,
+            candidates,
+        };
+        window.addEventListener('pointermove', onPinDragPointerMove, true);
+        window.addEventListener('pointerup', onPinDragPointerUp, true);
+        window.addEventListener('pointercancel', onPinDragPointerCancel, true);
+    }
+
+    function createDragHandle(rowEl, dragKey) {
+        const handle = document.createElement('button');
+        handle.type = 'button';
+        handle.className = 'lms-drag-handle';
+        handle.setAttribute('aria-label', '拖动调整收藏顺序');
+        handle.title = '拖动排序';
+        handle.tabIndex = -1;
+        handle.appendChild(createGripDotsSvg());
+        handle.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+        });
+        handle.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+        });
+        handle.addEventListener('pointerdown', (e) => {
+            startPinDrag(e, rowEl, dragKey);
+        });
+        return handle;
     }
 
     function appendTagBadges(container, { tagTitle, tagDescription, isLeavingSoon, isNew, quotaFraction, isZeroQuota, isLowQuota }) {
@@ -3639,7 +4012,10 @@ export function initModelSearch() {
         }
     }
 
-    function buildSingleEntryRow(entry, { isPinned, showOrchBadge, showEffortBadge }) {
+    function buildSingleEntryRow(
+        entry,
+        { isPinned, showOrchBadge, showEffortBadge, allowPinReorder = false, showDragHandle = false }
+    ) {
         const rowEl = document.createElement('div');
         rowEl.className = 'lms-row';
         if (entry.isActive) rowEl.classList.add('lms-row-active');
@@ -3647,9 +4023,17 @@ export function initModelSearch() {
         rowEl.setAttribute('role', 'option');
         rowEl.setAttribute('aria-selected', entry.isActive ? 'true' : 'false');
 
+        const canDrag = Boolean(allowPinReorder && isPinned && entry.key);
+        if (canDrag) {
+            rowEl.dataset.pinDragKey = entry.key;
+        }
+
         const leftEl = document.createElement('div');
         leftEl.className = 'lms-row-left';
 
+        if (canDrag && showDragHandle) {
+            leftEl.appendChild(createDragHandle(rowEl, entry.key));
+        }
         leftEl.appendChild(createPinButton(entry.key, isPinned));
 
         if (showOrchBadge && entry.kind === 'orch') {
@@ -3698,6 +4082,7 @@ export function initModelSearch() {
         navItems.push({ type: 'single', rowEl, entry });
 
         rowEl.addEventListener('mouseenter', () => {
+            if (activePinDrag && activePinDrag.activated) return;
             focusedRowIdx = navIndex;
             focusedPillIdx = 0;
             applyFocusHighlight();
@@ -3706,6 +4091,11 @@ export function initModelSearch() {
             e.preventDefault();
         });
         rowEl.addEventListener('click', (e) => {
+            if (Date.now() < suppressRowClickUntil) {
+                e.preventDefault();
+                e.stopPropagation();
+                return;
+            }
             e.preventDefault();
             e.stopPropagation();
             handleSelectEntry(entry);
@@ -3714,13 +4104,19 @@ export function initModelSearch() {
         return rowEl;
     }
 
-    function buildBrowseCatalogRow(row, pinnedSet, { showOrchBadge = false } = {}) {
+    function buildBrowseCatalogRow(
+        row,
+        pinnedSet,
+        { showOrchBadge = false, allowPinReorder = false, showDragHandle = false } = {}
+    ) {
         if (!row.isMultiEffort || row.pills.length === 0) {
             const entry = row.defaultEntry;
             return buildSingleEntryRow(entry, {
                 isPinned: pinnedSet.has(entry.key),
                 showOrchBadge,
                 showEffortBadge: false,
+                allowPinReorder,
+                showDragHandle,
             });
         }
 
@@ -3739,6 +4135,13 @@ export function initModelSearch() {
         const pinTargetKey = pinnedSet.has(row.defaultEntry.key)
             ? row.defaultEntry.key
             : (pinnedPill ? pinnedPill.key : row.defaultEntry.key);
+        const canDrag = Boolean(allowPinReorder && isRowPinned && pinTargetKey);
+        if (canDrag) {
+            rowEl.dataset.pinDragKey = pinTargetKey;
+        }
+        if (canDrag && showDragHandle) {
+            leftEl.appendChild(createDragHandle(rowEl, pinTargetKey));
+        }
         leftEl.appendChild(createPinButton(pinTargetKey, isRowPinned));
 
         if (showOrchBadge && row.kind === 'orch') {
@@ -3788,6 +4191,7 @@ export function initModelSearch() {
             pillBtn.title = pillTitle;
 
             pillBtn.addEventListener('mouseenter', () => {
+                if (activePinDrag && activePinDrag.activated) return;
                 focusedRowIdx = navIndex;
                 focusedPillIdx = pIdx;
                 applyFocusHighlight();
@@ -3797,6 +4201,11 @@ export function initModelSearch() {
                 e.stopPropagation();
             });
             pillBtn.addEventListener('click', (e) => {
+                if (Date.now() < suppressRowClickUntil) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    return;
+                }
                 e.preventDefault();
                 e.stopPropagation();
                 handleSelectEntry(pillEntry);
@@ -3814,6 +4223,7 @@ export function initModelSearch() {
         navItems.push(navItem);
 
         rowEl.addEventListener('mouseenter', () => {
+            if (activePinDrag && activePinDrag.activated) return;
             if (focusedRowIdx !== navIndex) {
                 focusedRowIdx = navIndex;
                 focusedPillIdx = getDefaultPillIdxForNavItem(navItem);
@@ -3824,6 +4234,11 @@ export function initModelSearch() {
             e.preventDefault();
         });
         rowEl.addEventListener('click', (e) => {
+            if (Date.now() < suppressRowClickUntil) {
+                e.preventDefault();
+                e.stopPropagation();
+                return;
+            }
             e.preventDefault();
             e.stopPropagation();
             handleSelectEntry(row.defaultEntry);
@@ -3948,6 +4363,7 @@ export function initModelSearch() {
 
     function renderBody({ preserveScroll = false } = {}) {
         if (!bodyEl || !activeCatalog) return;
+        cancelPinDrag();
         const prevScrollTop = preserveScroll ? bodyEl.scrollTop : 0;
         const prevFocusedIdx = preserveScroll ? focusedRowIdx : -1;
         const prevFocusedPillIdx = preserveScroll ? focusedPillIdx : 0;
@@ -4002,9 +4418,17 @@ export function initModelSearch() {
 
             // 2. Bottom Section — 常用模型 (Normal + Orchestrator with full inline effort pills, closest to trigger)
             if (recentRows.length > 0) {
+                const pinnedRecentCount = recentRows.filter((row) => isCatalogRowPinned(row, pinnedSet)).length;
+                const allowPinReorder = pinnedRecentCount >= 2;
                 const recentSec = createSection('常用模型');
                 for (const row of recentRows) {
-                    recentSec.appendChild(buildBrowseCatalogRow(row, pinnedSet, { showOrchBadge: true }));
+                    recentSec.appendChild(
+                        buildBrowseCatalogRow(row, pinnedSet, {
+                            showOrchBadge: true,
+                            allowPinReorder,
+                            showDragHandle: allowPinReorder,
+                        })
+                    );
                 }
                 bodyEl.appendChild(recentSec);
             }
@@ -4110,6 +4534,7 @@ export function initModelSearch() {
     }
 
     function closePanel({ restoreFocus = false } = {}) {
+        cancelPinDrag();
         const hadOpen = isOpen || isQuotaOpen;
         if (!hadOpen && !overlayEl) return;
         isOpen = false;
@@ -4228,6 +4653,10 @@ export function initModelSearch() {
         if (e.key === 'Escape') {
             e.preventDefault();
             e.stopImmediatePropagation();
+            if (activePinDrag) {
+                cancelPinDrag();
+                return;
+            }
             if (isOpen) {
                 closePanel({ restoreFocus: true });
             } else {
@@ -4350,6 +4779,7 @@ export function initModelSearch() {
 
     // Hot-reload cleanup hook
     window.__leviosaModelSearchCleanup = () => {
+        cancelPinDrag();
         observer.disconnect();
         document.removeEventListener('DOMContentLoaded', startObservingBody);
         document.removeEventListener('pointerdown', onPointerOrMouseDown, true);
