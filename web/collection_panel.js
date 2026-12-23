@@ -17,6 +17,8 @@ const API_BASE = 'http://127.0.0.1:9216/api/script/apps/com.google.antigravity/w
 const STORAGE_KEY = 'leviosa_conversation_collections_v1';
 const PANEL_ID = 'leviosa-collection-panel';
 const STYLE_ID = 'leviosa-collection-style';
+const TAG_POPOVER_ID = 'leviosa-lcp-tag-popover';
+const PRESET_FAVORITE_TAGS = ['待验证'];
 const COLLECT_MENU_ITEM_TESTID = 'leviosa-conversation-collect-menu-item';
 const PIN_MENU_ITEM_SELECTOR = '[data-testid="conversation-pin-menu-item"]';
 const CONTEXT_MENU_SELECTOR = '.agy-overlay[role="menu"]';
@@ -48,8 +50,17 @@ let activationConfirmed = false;
 let activationStartedAt = 0;
 let lastMenuTriggerConvo = null;
 
+let activeTagPopoverEl = null;
+let activeTagPopoverAnchor = null;
+let activeTagPopoverUuid = null;
+
 let collectionsState = createEmptyCollectionsState();
 let favoritesSet = new Set();
+
+function normalizeFavoriteTag(rawTag) {
+    if (typeof rawTag !== 'string') return '';
+    return rawTag.trim().replace(/\s+/g, ' ').slice(0, 24);
+}
 
 function createEmptyCollectionsState() {
     return {
@@ -120,6 +131,10 @@ function normalizeStateShape(raw) {
             note: typeof item === 'object' && typeof item.note === 'string' ? item.note.trim() : '',
             addedAt: typeof item === 'object' && typeof item.addedAt === 'string' ? item.addedAt : new Date().toISOString(),
         };
+        const tag = typeof item === 'object' ? normalizeFavoriteTag(item.tag) : '';
+        if (tag) {
+            fav.tag = tag;
+        }
         if (Boolean(item && typeof item === 'object' && item.hidden)) {
             fav.hidden = true;
         }
@@ -210,6 +225,7 @@ export function getVisibleCollectionCount() {
 }
 
 export function _resetCollectionStateForTesting() {
+    closeTagPopover();
     collectionsState = createEmptyCollectionsState();
     favoritesSet = new Set();
     mutationSeq = 0;
@@ -622,6 +638,8 @@ export async function collectConversation(meta, options = {}) {
     const title = (typeof meta === 'object' && meta && typeof meta.title === 'string') ? meta.title.trim() : '';
     const project = (typeof meta === 'object' && meta && typeof meta.project === 'string') ? meta.project.trim() : '';
     const note = (typeof meta === 'object' && meta && typeof meta.note === 'string') ? meta.note.trim() : '';
+    const hasTagOverride = typeof meta === 'object' && meta && meta.tag !== undefined;
+    const overrideTag = hasTagOverride ? normalizeFavoriteTag(meta.tag) : '';
     const hasHiddenOverride = typeof meta === 'object' && meta && meta.hidden !== undefined;
     const nowIso = new Date().toISOString();
 
@@ -633,6 +651,7 @@ export async function collectConversation(meta, options = {}) {
     if (existingIdx >= 0) {
         const prev = nextFavorites[existingIdx];
         const nextHidden = hasHiddenOverride ? Boolean(meta.hidden) : Boolean(prev.hidden);
+        const nextTag = hasTagOverride ? overrideTag : normalizeFavoriteTag(prev.tag);
         const updatedEntry = {
             id: uuid,
             title: title || prev.title,
@@ -640,6 +659,9 @@ export async function collectConversation(meta, options = {}) {
             note: note || prev.note,
             addedAt: prev.addedAt || nowIso,
         };
+        if (nextTag) {
+            updatedEntry.tag = nextTag;
+        }
         if (nextHidden) {
             updatedEntry.hidden = true;
         }
@@ -652,6 +674,9 @@ export async function collectConversation(meta, options = {}) {
             note,
             addedAt: nowIso,
         };
+        if (hasTagOverride && overrideTag) {
+            newEntry.tag = overrideTag;
+        }
         if (hasHiddenOverride && Boolean(meta.hidden)) {
             newEntry.hidden = true;
         }
@@ -682,6 +707,9 @@ export async function collectConversation(meta, options = {}) {
             note,
             addedAt: nowIso,
         };
+        if (hasTagOverride) {
+            payloadObj.tag = overrideTag;
+        }
         if (hasHiddenOverride) {
             payloadObj.hidden = Boolean(meta.hidden);
         }
@@ -699,6 +727,75 @@ export async function collectConversation(meta, options = {}) {
         return data || { success: true, id: uuid };
     } catch (err) {
         return { success: false, error: err?.message || String(err), id: uuid };
+    }
+}
+
+export async function setFavoriteTag(rawUuid, rawTag, options = {}) {
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
+    const uuid = normalizeUuid(rawUuid);
+    if (!uuid) {
+        return { success: false, error: 'Invalid uuid' };
+    }
+
+    const idx = collectionsState.favorites.findIndex(item => item.id === uuid);
+    if (idx < 0) {
+        return { success: false, error: 'Favorite not found' };
+    }
+
+    const tag = normalizeFavoriteTag(rawTag);
+    const nowIso = new Date().toISOString();
+
+    mutationSeq++;
+    const opSeq = mutationSeq;
+
+    const nextFavorites = collectionsState.favorites.slice();
+    const updatedEntry = { ...nextFavorites[idx] };
+    if (tag) {
+        updatedEntry.tag = tag;
+    } else {
+        delete updatedEntry.tag;
+    }
+    nextFavorites[idx] = updatedEntry;
+
+    if (Array.isArray(enrichedItems) && enrichedItems.length > 0) {
+        enrichedItems = enrichedItems.map(item => {
+            if (item && normalizeUuid(item.id) === uuid) {
+                return { ...item, tag };
+            }
+            return item;
+        });
+    }
+
+    saveLocalCollections({
+        ...collectionsState,
+        updatedAt: nowIso,
+        favorites: nextFavorites,
+    });
+    dispatchCollectionChanged({ tagUpdatedUuid: uuid, tag });
+    if (isPanelOpen) {
+        renderPanelBody();
+    }
+
+    if (options.skipBackend || typeof fetchImpl !== 'function') {
+        return { success: true, id: uuid, tag, localOnly: true };
+    }
+
+    try {
+        const payloadB64 = encodePayloadB64Url({ uuid, tag });
+        const url = `${API_BASE}?action=set_favorite_tag&nocache=1&_t=${Date.now()}&payload_b64=${encodeURIComponent(payloadB64)}`;
+        const res = await fetchImpl(url);
+        const data = await res.json();
+        if (data && data.success && data.collections && mutationSeq === opSeq) {
+            saveLocalCollections(data.collections);
+            if (isPanelOpen) {
+                renderPanelBody();
+            } else {
+                renderPanelHeaderActions();
+            }
+        }
+        return data || { success: true, id: uuid, tag };
+    } catch (err) {
+        return { success: false, error: err?.message || String(err), id: uuid, tag };
     }
 }
 
@@ -1080,6 +1177,8 @@ const COLLECTION_PANEL_CSS = `
         #leviosa-collection-button *,
         #${PANEL_ID},
         #${PANEL_ID} *,
+        #${TAG_POPOVER_ID},
+        #${TAG_POPOVER_ID} *,
         [data-testid="${COLLECT_MENU_ITEM_TESTID}"],
         [data-testid="${COLLECT_MENU_ITEM_TESTID}"] * {
             -webkit-app-region: no-drag !important;
@@ -1415,6 +1514,21 @@ const COLLECTION_PANEL_CSS = `
             border: 1px solid rgba(168, 85, 247, 0.28);
         }
 
+        #${PANEL_ID} .lcp-pill-tag {
+            background: rgba(45, 212, 191, 0.14);
+            color: rgb(153, 246, 228);
+            border: 1px solid rgba(45, 212, 191, 0.34);
+            max-width: 120px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        #${PANEL_ID} .lcp-pill-tag.is-verify {
+            background: rgba(245, 158, 11, 0.18);
+            color: rgb(253, 224, 71);
+            border: 1px solid rgba(245, 158, 11, 0.44);
+        }
+
         #${PANEL_ID} .lcp-item-actions {
             display: none;
             align-items: center;
@@ -1441,6 +1555,18 @@ const COLLECTION_PANEL_CSS = `
             color: rgba(156, 163, 175, 0.92);
             cursor: pointer;
             transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+        }
+
+        #${PANEL_ID} .lcp-tag-btn.has-tag {
+            color: rgb(253, 224, 71);
+            border-color: rgba(245, 158, 11, 0.38);
+            background: rgba(245, 158, 11, 0.12);
+        }
+
+        #${PANEL_ID} .lcp-tag-btn:hover {
+            background: rgba(56, 189, 248, 0.18);
+            border-color: rgba(56, 189, 248, 0.42);
+            color: rgb(186, 230, 253);
         }
 
         #${PANEL_ID} .lcp-hide-btn:hover {
@@ -1514,6 +1640,115 @@ const COLLECTION_PANEL_CSS = `
             flex-direction: column;
             align-items: center;
             gap: 6px;
+        }
+
+        #${TAG_POPOVER_ID} {
+            position: fixed;
+            z-index: 100001;
+            width: 196px;
+            padding: 8px;
+            border-radius: 9px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(20, 22, 28, 0.94);
+            backdrop-filter: blur(18px) saturate(140%);
+            -webkit-backdrop-filter: blur(18px) saturate(140%);
+            box-shadow: 0 12px 30px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            color: #e5e7eb;
+            font-family: inherit;
+        }
+
+        #${TAG_POPOVER_ID} .lcp-tag-popover-presets {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+        }
+
+        #${TAG_POPOVER_ID} .lcp-tag-preset-btn,
+        #${TAG_POPOVER_ID} .lcp-tag-clear-btn,
+        #${TAG_POPOVER_ID} .lcp-tag-save-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            height: 24px;
+            padding: 0 8px;
+            border-radius: 6px;
+            font-size: 11px;
+            font-weight: 500;
+            cursor: pointer;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(255, 255, 255, 0.06);
+            color: #e5e7eb;
+            white-space: nowrap;
+            transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+        }
+
+        #${TAG_POPOVER_ID} .lcp-tag-preset-btn:hover {
+            background: rgba(245, 158, 11, 0.18);
+            border-color: rgba(245, 158, 11, 0.42);
+            color: rgb(253, 224, 71);
+        }
+
+        #${TAG_POPOVER_ID} .lcp-tag-preset-btn.is-active {
+            background: rgba(245, 158, 11, 0.24);
+            border-color: rgba(245, 158, 11, 0.58);
+            color: rgb(254, 240, 138);
+        }
+
+        #${TAG_POPOVER_ID} .lcp-tag-clear-btn {
+            color: rgba(209, 213, 219, 0.85);
+            background: rgba(255, 255, 255, 0.04);
+        }
+
+        #${TAG_POPOVER_ID} .lcp-tag-clear-btn:hover {
+            background: rgba(239, 68, 68, 0.20);
+            border-color: rgba(239, 68, 68, 0.44);
+            color: rgb(252, 165, 165);
+        }
+
+        #${TAG_POPOVER_ID} .lcp-tag-input-row {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+        }
+
+        #${TAG_POPOVER_ID} .lcp-tag-input {
+            flex: 1 1 auto;
+            min-width: 0;
+            height: 24px;
+            padding: 0 7px;
+            border-radius: 6px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(0, 0, 0, 0.36);
+            color: #f3f4f6;
+            font-size: 11px;
+            outline: none;
+        }
+
+        #${TAG_POPOVER_ID} .lcp-tag-input:focus {
+            border-color: rgba(245, 158, 11, 0.55);
+            background: rgba(0, 0, 0, 0.52);
+        }
+
+        #${TAG_POPOVER_ID} .lcp-tag-input::placeholder {
+            color: rgba(156, 163, 175, 0.65);
+        }
+
+        #${TAG_POPOVER_ID} .lcp-tag-save-btn {
+            flex-shrink: 0;
+            padding: 0 7px;
+            background: rgba(45, 212, 191, 0.14);
+            border-color: rgba(45, 212, 191, 0.36);
+            color: rgb(153, 246, 228);
+        }
+
+        #${TAG_POPOVER_ID} .lcp-tag-save-btn:hover {
+            background: rgba(45, 212, 191, 0.26);
+            border-color: rgba(45, 212, 191, 0.55);
+            color: #ffffff;
         }
     `;
 
@@ -1645,6 +1880,15 @@ function ensurePanelElement() {
         }
     });
 
+    const listEl = el.querySelector('#lcp-list');
+    if (listEl) {
+        listEl.addEventListener('scroll', () => {
+            if (activeTagPopoverEl) {
+                closeTagPopover();
+            }
+        }, { passive: true });
+    }
+
     return panelEl;
 }
 
@@ -1703,6 +1947,7 @@ function getDisplayItems() {
             const fav = favMap.get(normId);
             return {
                 ...item,
+                tag: fav ? normalizeFavoriteTag(fav.tag) : normalizeFavoriteTag(item.tag),
                 hidden: fav ? Boolean(fav.hidden) : Boolean(item.hidden),
             };
         });
@@ -1712,6 +1957,7 @@ function getDisplayItems() {
         title: fav.title || 'Untitled Conversation',
         project: fav.project || 'General',
         note: fav.note || '',
+        tag: normalizeFavoriteTag(fav.tag),
         addedAt: fav.addedAt,
         hidden: Boolean(fav.hidden),
         isRunning: false,
@@ -1814,6 +2060,173 @@ function applyProjectDotColor(projectName) {
     }).catch(() => {});
 }
 
+function buildTagSvg() {
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"></path><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"></circle></svg>`;
+}
+
+export function closeTagPopover() {
+    if (activeTagPopoverEl && activeTagPopoverEl.parentElement) {
+        activeTagPopoverEl.parentElement.removeChild(activeTagPopoverEl);
+    } else if (typeof document !== 'undefined') {
+        const orphan = document.getElementById(TAG_POPOVER_ID);
+        if (orphan && orphan.parentElement) {
+            orphan.parentElement.removeChild(orphan);
+        }
+    }
+    activeTagPopoverEl = null;
+    activeTagPopoverAnchor = null;
+    activeTagPopoverUuid = null;
+}
+
+function positionTagPopover(popoverEl, anchorEl) {
+    if (!popoverEl || typeof window === 'undefined') return;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const anchorRect = anchorEl && typeof anchorEl.getBoundingClientRect === 'function'
+        ? anchorEl.getBoundingClientRect()
+        : { left: 16, top: 80, right: 38, bottom: 102, width: 22, height: 22 };
+    const popRect = typeof popoverEl.getBoundingClientRect === 'function'
+        ? popoverEl.getBoundingClientRect()
+        : { width: 196, height: 76 };
+    const popW = popRect.width > 0 ? popRect.width : 196;
+    const popH = popRect.height > 0 ? popRect.height : 76;
+
+    let left = anchorRect.right - popW;
+    if (left < 8) left = anchorRect.left;
+    left = Math.max(8, Math.min(left, Math.max(8, vw - popW - 8)));
+
+    let top = anchorRect.bottom + 6;
+    if (top + popH > vh - 8) {
+        top = Math.max(8, anchorRect.top - popH - 6);
+    }
+
+    popoverEl.style.left = `${Math.round(left)}px`;
+    popoverEl.style.top = `${Math.round(top)}px`;
+}
+
+function openTagPopover(anchorBtn, rawUuid) {
+    if (typeof document === 'undefined' || !document.body) return;
+    const uuid = normalizeUuid(rawUuid);
+    if (!uuid) return;
+
+    if (activeTagPopoverEl && activeTagPopoverUuid === uuid) {
+        closeTagPopover();
+        return;
+    }
+
+    closeTagPopover();
+    ensureStyles();
+
+    const fav = collectionsState.favorites.find(item => item.id === uuid);
+    if (!fav) return;
+    const currentTag = normalizeFavoriteTag(fav.tag);
+
+    const pop = document.createElement('div');
+    pop.id = TAG_POPOVER_ID;
+    pop.className = 'lcp-tag-popover';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', '设置收藏标签');
+    pop.style.position = 'fixed';
+    pop.style.zIndex = '100001';
+
+    const presetButtonsHtml = PRESET_FAVORITE_TAGS.map(preset => (
+        `<button type="button" class="lcp-tag-preset-btn${currentTag === preset ? ' is-active' : ''}" data-lcp-preset-tag="${escapeHtml(preset)}">${escapeHtml(preset)}</button>`
+    )).join('');
+    const clearButtonHtml = currentTag
+        ? `<button type="button" class="lcp-tag-clear-btn" data-lcp-clear-tag="true">清除</button>`
+        : '';
+
+    pop.innerHTML = `
+        <div class="lcp-tag-popover-presets">
+            ${presetButtonsHtml}
+            ${clearButtonHtml}
+        </div>
+        <div class="lcp-tag-input-row">
+            <input type="text" class="lcp-tag-input" data-lcp-tag-input="true" maxlength="24" placeholder="自定义标签..." value="${escapeHtml(currentTag)}">
+            <button type="button" class="lcp-tag-save-btn" data-lcp-save-tag="true" title="保存标签" aria-label="保存标签">确定</button>
+        </div>
+    `;
+
+    document.body.appendChild(pop);
+    activeTagPopoverEl = pop;
+    activeTagPopoverAnchor = anchorBtn;
+    activeTagPopoverUuid = uuid;
+
+    positionTagPopover(pop, anchorBtn);
+
+    const inputEl = pop.querySelector('[data-lcp-tag-input="true"]');
+    if (inputEl) {
+        inputEl.value = currentTag;
+    }
+
+    pop.addEventListener('click', (e) => {
+        e.stopPropagation();
+    });
+
+    pop.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            closeTagPopover();
+        }
+    });
+
+    pop.querySelectorAll('[data-lcp-preset-tag]').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const preset = btn.getAttribute('data-lcp-preset-tag') || '';
+            const nextTag = currentTag === preset ? '' : preset;
+            closeTagPopover();
+            setFavoriteTag(uuid, nextTag);
+        });
+    });
+
+    const clearBtn = pop.querySelector('[data-lcp-clear-tag="true"]');
+    if (clearBtn) {
+        clearBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            closeTagPopover();
+            setFavoriteTag(uuid, '');
+        });
+    }
+
+    const commitInputTag = () => {
+        const nextVal = inputEl ? inputEl.value : '';
+        closeTagPopover();
+        setFavoriteTag(uuid, nextVal);
+    };
+
+    const saveBtn = pop.querySelector('[data-lcp-save-tag="true"]');
+    if (saveBtn) {
+        saveBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            commitInputTag();
+        });
+    }
+
+    if (inputEl) {
+        inputEl.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                e.stopPropagation();
+                commitInputTag();
+            } else if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                closeTagPopover();
+            }
+        });
+        if (typeof inputEl.focus === 'function') {
+            try {
+                inputEl.focus();
+            } catch (_err) {}
+        }
+    }
+}
+
 function buildEyeSvg(isHidden) {
     if (isHidden) {
         return `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
@@ -1828,6 +2241,10 @@ function renderPanelBody() {
     const listEl = panelEl.querySelector('#lcp-list');
     if (!listEl) return;
 
+    if (activeTagPopoverUuid && !favoritesSet.has(activeTagPopoverUuid)) {
+        closeTagPopover();
+    }
+
     const allItems = getDisplayItems();
     const q = searchQuery.toLowerCase();
     const filtered = q
@@ -1835,8 +2252,9 @@ function renderPanelBody() {
             const title = String(item.title || '').toLowerCase();
             const project = String(item.project || '').toLowerCase();
             const note = String(item.note || '').toLowerCase();
+            const tag = String(item.tag || '').toLowerCase();
             const id = String(item.id || '').toLowerCase();
-            return title.includes(q) || project.includes(q) || note.includes(q) || id.includes(q);
+            return title.includes(q) || project.includes(q) || note.includes(q) || tag.includes(q) || id.includes(q);
         })
         : allItems;
 
@@ -1863,6 +2281,10 @@ function renderPanelBody() {
         const cachedColor = PROJECT_COLOR_CACHE.get(proj) || '';
         const isCurrent = activeUrlUuid === item.id;
         const isHidden = Boolean(item.hidden);
+        const tag = normalizeFavoriteTag(item.tag);
+        const tagPillHtml = tag
+            ? `<span class="lcp-pill lcp-pill-tag${tag === '待验证' ? ' is-verify' : ''}" title="${escapeHtml(tag)}">${escapeHtml(tag)}</span>`
+            : '';
         const statusPills = [];
         if (item.isRunning) {
             statusPills.push(`<span class="lcp-pill lcp-pill-running">Running</span>`);
@@ -1886,11 +2308,13 @@ function renderPanelBody() {
                     </div>
                     <div class="lcp-item-meta">
                         <span class="lcp-project-badge" title="${escapeHtml(proj)}">${escapeHtml(proj)}</span>
+                        ${tagPillHtml}
                         ${item.relativeTime ? `<span>${escapeHtml(item.relativeTime)}</span>` : ''}
                         ${statusPills.join('')}
                     </div>
                 </div>
                 <div class="lcp-item-actions">
+                    <button type="button" class="lcp-row-action-btn lcp-tag-btn${tag ? ' has-tag' : ''}" data-lcp-edit-tag="${escapeHtml(item.id)}" title="${tag ? `修改标签: ${escapeHtml(tag)}` : '添加标签'}" aria-label="设置标签">${buildTagSvg()}</button>
                     <button type="button" class="lcp-row-action-btn lcp-hide-btn" data-lcp-toggle-hidden="${escapeHtml(item.id)}" data-lcp-is-hidden="${isHidden ? 'true' : 'false'}" title="${isHidden ? '取消隐藏收藏' : '隐藏收藏（不计入数量，长期收纳）'}" aria-label="${isHidden ? '取消隐藏收藏' : '隐藏收藏'}">${buildEyeSvg(isHidden)}</button>
                     <button type="button" class="lcp-row-action-btn lcp-remove-btn" data-lcp-remove="${escapeHtml(item.id)}" title="从收藏夹移出" aria-label="从收藏夹移出">
                         <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1940,12 +2364,23 @@ function renderPanelBody() {
 
     listEl.querySelectorAll('.lcp-item').forEach(rowEl => {
         rowEl.addEventListener('click', (e) => {
-            if (e.target.closest('[data-lcp-remove], [data-lcp-toggle-hidden]')) return;
+            if (e.target.closest('[data-lcp-remove], [data-lcp-toggle-hidden], [data-lcp-edit-tag]')) return;
             e.preventDefault();
             e.stopPropagation();
             const uuid = rowEl.getAttribute('data-lcp-uuid');
             if (uuid) {
                 activateConversationFromPanel(uuid);
+            }
+        });
+    });
+
+    listEl.querySelectorAll('[data-lcp-edit-tag]').forEach(btnEl => {
+        btnEl.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const uuid = btnEl.getAttribute('data-lcp-edit-tag');
+            if (uuid) {
+                openTagPopover(btnEl, uuid);
             }
         });
     });
@@ -2044,6 +2479,7 @@ export function toggleCollectionPanel(forceState = null) {
             }, 30);
         }
     } else {
+        closeTagPopover();
         isHiddenSectionExpanded = false;
         el.style.display = 'none';
     }
@@ -2227,6 +2663,8 @@ export function initCollectionPanel() {
             collectConversation,
             uncollectConversation,
             toggleFavoriteHidden,
+            setFavoriteTag,
+            closeTagPopover,
         };
     }
 
@@ -2284,10 +2722,18 @@ export function initCollectionPanel() {
     document.addEventListener('mousedown', recordMenuTrigger, true);
     document.addEventListener('contextmenu', recordMenuTrigger, true);
 
-    // 4. Close panel on Esc / outside click; clear activatedFromPanelUuid on explicit navigation clicks
+    // 4. Close popover/panel on Esc / outside click; clear activatedFromPanelUuid on explicit navigation clicks
     document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && isPanelOpen) {
-            toggleCollectionPanel(false);
+        if (e.key === 'Escape') {
+            if (activeTagPopoverEl) {
+                e.preventDefault();
+                e.stopPropagation();
+                closeTagPopover();
+                return;
+            }
+            if (isPanelOpen) {
+                toggleCollectionPanel(false);
+            }
         }
     });
 
@@ -2295,8 +2741,14 @@ export function initCollectionPanel() {
         const target = e && e.target;
         if (!target || typeof target.closest !== 'function') return;
 
+        if (activeTagPopoverEl) {
+            if (!target.closest(`#${TAG_POPOVER_ID}`) && !target.closest('[data-lcp-edit-tag]')) {
+                closeTagPopover();
+            }
+        }
+
         if (isPanelOpen) {
-            if (!target.closest(`#${PANEL_ID}`) && !target.closest('#leviosa-collection-button')) {
+            if (!target.closest(`#${PANEL_ID}`) && !target.closest('#leviosa-collection-button') && !target.closest(`#${TAG_POPOVER_ID}`)) {
                 toggleCollectionPanel(false);
             }
         }
@@ -2324,6 +2776,7 @@ export function initCollectionPanel() {
     });
 
     window.addEventListener('resize', () => {
+        if (activeTagPopoverEl) closeTagPopover();
         if (isPanelOpen) positionPanel();
     });
 
@@ -2353,11 +2806,11 @@ export function initCollectionPanel() {
      * 3. Caveats: Mutations on parents outside our UI (e.g. React inserting `#leviosa-collection-button`
      *    or sidebar rows / context menus) still pass through so badge hydration and menu injection work.
      */
-    const OWN_COLLECTION_UI_SELECTOR = `#leviosa-collection-badge, #leviosa-collection-button, #${PANEL_ID}`;
+    const OWN_COLLECTION_UI_SELECTOR = `#leviosa-collection-badge, #leviosa-collection-button, #${PANEL_ID}, #${TAG_POPOVER_ID}`;
     const isInsideOwnCollectionUi = (el) => {
         if (!el || el.nodeType !== 1) return false;
         const id = el.id || '';
-        if (id === 'leviosa-collection-badge' || id === 'leviosa-collection-button' || id === PANEL_ID) {
+        if (id === 'leviosa-collection-badge' || id === 'leviosa-collection-button' || id === PANEL_ID || id === TAG_POPOVER_ID) {
             return true;
         }
         return typeof el.closest === 'function' && Boolean(el.closest(OWN_COLLECTION_UI_SELECTOR));

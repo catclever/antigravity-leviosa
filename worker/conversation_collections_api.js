@@ -85,6 +85,11 @@ function normalizeIsoOrNull(val) {
     return Number.isFinite(ms) ? trimmed : null;
 }
 
+function normalizeFavoriteTag(rawTag) {
+    if (typeof rawTag !== 'string') return '';
+    return rawTag.trim().replace(/\s+/g, ' ').slice(0, 24);
+}
+
 function normalizeFavorites(rawFavorites, fallbackIso) {
     if (!Array.isArray(rawFavorites)) return [];
     const seen = new Set();
@@ -97,6 +102,7 @@ function normalizeFavorites(rawFavorites, fallbackIso) {
         let title = '';
         let project = '';
         let note = '';
+        let tag = '';
         let addedAt = null;
         let hidden = false;
 
@@ -107,6 +113,7 @@ function normalizeFavorites(rawFavorites, fallbackIso) {
             title = typeof entry.title === 'string' ? entry.title.trim() : '';
             project = typeof entry.project === 'string' ? entry.project.trim() : '';
             note = typeof entry.note === 'string' ? entry.note.trim() : '';
+            tag = normalizeFavoriteTag(entry.tag);
             addedAt = normalizeIsoOrNull(entry.addedAt);
             hidden = parseExplicitBoolean(entry.hidden) === true;
         } else {
@@ -124,6 +131,9 @@ function normalizeFavorites(rawFavorites, fallbackIso) {
             note,
             addedAt: addedAt || defaultIso
         };
+        if (tag) {
+            normalizedEntry.tag = tag;
+        }
         if (hidden) {
             normalizedEntry.hidden = true;
         }
@@ -654,6 +664,7 @@ async function handleListFavorites(collections) {
             title,
             project,
             note: fav.note || '',
+            tag: normalizeFavoriteTag(fav.tag || ''),
             addedAt: fav.addedAt,
             hidden: Boolean(fav.hidden),
             isRunning,
@@ -755,11 +766,14 @@ async function handleConversationCollections(query = {}) {
             const hasTitle = payload.title !== undefined || query.title !== undefined;
             const hasProject = payload.project !== undefined || query.project !== undefined;
             const hasNote = payload.note !== undefined || query.note !== undefined;
+            const hasTag = payload.tag !== undefined || query.tag !== undefined;
             const hasHidden = payload.hidden !== undefined || query.hidden !== undefined;
+            const rawTag = payload.tag !== undefined ? payload.tag : (query.tag !== undefined ? safeDecodeParam(query.tag) : '');
             const rawHidden = payload.hidden !== undefined ? payload.hidden : query.hidden;
             const nextTitle = hasTitle ? String(payload.title !== undefined ? payload.title : safeDecodeParam(query.title)).trim() : '';
             const nextProject = hasProject ? String(payload.project !== undefined ? payload.project : safeDecodeParam(query.project)).trim() : '';
             const nextNote = hasNote ? String(payload.note !== undefined ? payload.note : safeDecodeParam(query.note)).trim() : '';
+            const nextTag = hasTag ? normalizeFavoriteTag(rawTag) : '';
             const nowIso = new Date().toISOString();
 
             const existing = readCollectionsWithMeta(filePath).collections;
@@ -772,6 +786,7 @@ async function handleConversationCollections(query = {}) {
                 const nextHidden = hasHidden
                     ? (parseExplicitBoolean(rawHidden) === true)
                     : Boolean(prev.hidden);
+                const finalTag = hasTag ? nextTag : normalizeFavoriteTag(prev.tag);
                 const updatedEntry = {
                     id,
                     title: hasTitle && nextTitle ? nextTitle : prev.title,
@@ -779,6 +794,9 @@ async function handleConversationCollections(query = {}) {
                     note: hasNote ? nextNote : prev.note,
                     addedAt: prev.addedAt || nowIso
                 };
+                if (finalTag) {
+                    updatedEntry.tag = finalTag;
+                }
                 if (nextHidden) {
                     updatedEntry.hidden = true;
                 }
@@ -793,6 +811,9 @@ async function handleConversationCollections(query = {}) {
                     note: nextNote,
                     addedAt: entryAddedAt
                 };
+                if (nextTag) {
+                    newEntry.tag = nextTag;
+                }
                 if (hasHidden && parseExplicitBoolean(rawHidden) === true) {
                     newEntry.hidden = true;
                 }
@@ -1025,6 +1046,68 @@ async function handleConversationCollections(query = {}) {
                 success: true,
                 id,
                 hidden: targetHidden,
+                collections: formatCollectionsPayload(written),
+                updatedAt: written.updatedAt
+            };
+        }
+
+        if (action === 'set_favorite_tag') {
+            const decoded = query && query.payload_b64 ? decodePayloadB64(query.payload_b64) : null;
+            if (query && query.payload_b64 && (!decoded || typeof decoded !== 'object' || Array.isArray(decoded))) {
+                return {
+                    success: false,
+                    error: 'Invalid payload_b64'
+                };
+            }
+
+            const payload = decoded || {};
+            const rawId = payload.id !== undefined
+                ? payload.id
+                : (payload.uuid !== undefined ? payload.uuid : safeDecodeParam(query.uuid || query.id || ''));
+            const id = normalizeUuid(rawId);
+            if (!id) {
+                return {
+                    success: false,
+                    error: 'Missing or invalid uuid'
+                };
+            }
+
+            const rawTag = payload.tag !== undefined
+                ? payload.tag
+                : (query.tag !== undefined ? safeDecodeParam(query.tag) : '');
+            const tag = normalizeFavoriteTag(rawTag);
+
+            const nowIso = new Date().toISOString();
+            const existing = readCollectionsWithMeta(filePath).collections;
+            const idx = existing.favorites.findIndex(item => item.id === id);
+            if (idx < 0) {
+                return {
+                    success: false,
+                    error: 'Favorite not found'
+                };
+            }
+
+            const nextFavorites = existing.favorites.slice();
+            const updated = { ...nextFavorites[idx] };
+            if (tag) {
+                updated.tag = tag;
+            } else {
+                delete updated.tag;
+            }
+            nextFavorites[idx] = updated;
+
+            const written = writeCollectionsAtomic(filePath, {
+                version: 1,
+                updatedAt: nowIso,
+                favorites: nextFavorites,
+                pinnedSnapshot: existing.pinnedSnapshot,
+                hiddenProjects: existing.hiddenProjects
+            });
+
+            return {
+                success: true,
+                id,
+                tag,
                 collections: formatCollectionsPayload(written),
                 updatedAt: written.updatedAt
             };
