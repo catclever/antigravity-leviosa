@@ -74,6 +74,23 @@ export async function fetchThemeColor(projectName) {
         return cached.color;
     }
 
+    // 逗号分隔的多候选项目（如 "antigravity-leviosa,com.google.antigravity" 或 "magician,invoker"）
+    // 逐个复用单项目查询与缓存，避免 URL 编码后的 %2C 命中网关负缓存
+    if (String(projectName).includes(',')) {
+        const subProjects = String(projectName).split(',').map(p => p.trim()).filter(Boolean);
+        if (subProjects.length > 1) {
+            for (const sub of subProjects) {
+                const subColor = await fetchThemeColor(sub);
+                if (subColor) {
+                    L2_CACHE.set(projectName, { color: subColor, timestamp: Date.now() });
+                    return subColor;
+                }
+            }
+            L2_CACHE.set(projectName, { color: null, timestamp: Date.now() });
+            return null;
+        }
+    }
+
     // 并发请求去重
     if (IN_FLIGHT_THEME.has(projectName)) {
         return IN_FLIGHT_THEME.get(projectName);

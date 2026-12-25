@@ -108,8 +108,25 @@ function readThemeColorFromSettings(settingsPath) {
     return colors['titleBar.activeBackground'] || colors['editor.background'] || settings['peacock.color'] || null;
 }
 
+function safeDecodeParam(val) {
+    if (typeof val !== 'string') return '';
+    let cur = val;
+    for (let i = 0; i < 2; i++) {
+        if (!cur.includes('%')) break;
+        try {
+            const next = decodeURIComponent(cur);
+            if (next === cur) break;
+            cur = next;
+        } catch (_err) {
+            break;
+        }
+    }
+    return cur;
+}
+
 module.exports = async function(query) {
-    const project = query.project;
+    const rawProject = query && query.project;
+    const project = safeDecodeParam(rawProject).trim();
 
     if (!project) {
         return { error: 'Missing project parameter', __taichi_ttl: 86400 };
