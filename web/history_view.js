@@ -24,6 +24,12 @@ let searchCollapsedProjects = new Set(); // 搜索态下默认全部展开，用
 let searchCollapsedMoreProjects = new Set(); // 搜索态下超过 5 条默认展开，用户手动折叠时记入此集合
 let searchCollapsedArchivedProjects = new Set(); // 搜索态下匹配到的归档抽屉默认展开，用户手动折叠时记入此集合
 let lastHistoryData = null;
+let lastHistoryCacheKey = '';
+let isHistoryDataDirty = false;
+let dataDirtyVersion = 0;
+let latestFetchSeq = 0;
+let savedScrollTop = 0;
+let globalListenersBound = false;
 let layoutRafId = null;
 let boundsResizeObserver = null;
 let observedDragBar = null;
@@ -68,6 +74,7 @@ function getProjectColor(name) {
     // 异步从 TaiChi 主题服务获取项目真实专属色并热更新 DOM
     fetchThemeColor(name).then(themeColor => {
         PROJECT_COLOR_CACHE.set(name, themeColor || null);
+        if (!isOpen) return;
         if (themeColor) {
             document.querySelectorAll(`[data-project-group="${escapeHtml(name)}"]`).forEach(card => {
                 card.style.setProperty('border', `1.5px solid ${themeColor}aa`, 'important');
@@ -366,15 +373,25 @@ function ensureHistoryContainer() {
     });
 
     historyContainer.innerHTML = `
+        <!-- 面板右上角浮动关闭按钮（零占位，不挤压标题栏） -->
+        <div style="position: sticky; top: 0; align-self: flex-end; width: 0; height: 0; z-index: 30;">
+            <button id="leviosa-history-close-btn" type="button" style="position: absolute; top: 16px; right: 20px;" class="inline-flex items-center font-medium transition-colors select-none outline-none cursor-pointer justify-center bg-muted border border-border text-secondary-foreground hover:text-foreground hover:bg-muted/80 h-7 w-7 rounded-lg" title="Close (Esc)" aria-label="Close conversation history">
+                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+            </button>
+        </div>
+
         <div class="w-full max-w-2xl flex flex-col px-8 pb-8 pt-0">
             <!-- Sticky Header -->
             <div id="leviosa-sticky-header" class="sticky top-0 z-20 bg-background pt-8 pb-4 flex flex-col gap-4">
-                <div class="flex items-center justify-between px-3">
-                    <h1 class="text-lg font-medium text-foreground select-none m-0 flex items-center gap-2">
+                <div class="flex items-center justify-between gap-2 px-3">
+                    <h1 class="text-lg font-medium text-foreground select-none m-0 flex items-center gap-2 whitespace-nowrap shrink-0">
                         <span>Conversation History</span>
                         <span class="text-xs px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-500 border border-amber-500/20 font-normal">Leviosa ⚡</span>
                     </h1>
-                    <span id="leviosa-history-counter" class="text-xs text-muted-foreground">Loading...</span>
+                    <span id="leviosa-history-counter" class="text-xs text-muted-foreground whitespace-nowrap">Loading...</span>
                 </div>
 
                 <!-- 搜索与筛选操作栏 -->
@@ -402,16 +419,6 @@ function ensureHistoryContainer() {
                         <span id="leviosa-filter-label">All</span>
                     </button>
 
-                    <!-- 30天自动归档生命周期巡检与执行按钮 -->
-                    <button id="leviosa-auto-archive-btn" class="inline-flex items-center font-medium transition-colors select-none outline-none cursor-pointer justify-center disabled:opacity-50 bg-muted border border-border text-secondary-foreground hover:text-foreground h-8 px-2.5 rounded-lg text-xs gap-1.5" title="扫描并执行 30 天空闲会话自动浅归档 / 深归档冷备（自动豁免活跃看板任务会话）">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <rect width="20" height="5" x="2" y="3" rx="1"></rect>
-                            <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"></path>
-                            <path d="M10 12h4"></path>
-                        </svg>
-                        <span id="leviosa-auto-archive-label">Auto Archive</span>
-                    </button>
-
                     <!-- 一键清理过期子代理按钮 (保护最近1小时活跃子代理) -->
                     <button id="leviosa-clean-subagents-btn" class="inline-flex items-center font-medium transition-colors select-none outline-none cursor-pointer justify-center disabled:opacity-50 bg-muted border border-border text-secondary-foreground hover:text-destructive hover:border-destructive/40 h-8 px-2.5 rounded-lg text-xs gap-1.5" title="清理 1 小时以前的子代理（最近活跃及运行中的子代理将安全保留）">
                         <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -420,6 +427,15 @@ function ensureHistoryContainer() {
                             <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path>
                         </svg>
                         <span id="leviosa-clean-subagents-label">Clean Subagents</span>
+                    </button>
+
+                    <!-- 30天自动归档生命周期巡检与执行按钮 (纯图标，置于刷新按钮左侧) -->
+                    <button id="leviosa-auto-archive-btn" class="inline-flex items-center font-medium transition-colors select-none outline-none cursor-pointer justify-center disabled:opacity-50 bg-muted border border-border text-secondary-foreground hover:text-foreground h-8 w-8 rounded-lg" title="Auto Archive: 扫描并执行 30 天空闲会话自动浅归档 / 深归档冷备（自动豁免活跃看板任务会话）" aria-label="Auto Archive">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <rect width="20" height="5" x="2" y="3" rx="1"></rect>
+                            <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"></path>
+                            <path d="M10 12h4"></path>
+                        </svg>
                     </button>
 
                     <!-- 刷新数据按钮 -->
@@ -452,11 +468,16 @@ function ensureHistoryContainer() {
             const nextQuery = e.target.value.trim();
             if (nextQuery !== searchQuery) {
                 searchQuery = nextQuery;
+                savedScrollTop = 0;
                 // 搜索词变化时重置搜索态手动折叠记录，确保命中的项目默认展开
                 searchCollapsedProjects.clear();
                 searchCollapsedMoreProjects.clear();
                 searchCollapsedArchivedProjects.clear();
-                fetchAndRenderHistory();
+                if (isOpen) {
+                    fetchAndRenderHistory();
+                } else {
+                    markHistoryDataDirty();
+                }
             }
         }, 200);
     });
@@ -467,6 +488,7 @@ function ensureHistoryContainer() {
     groupByBtn.addEventListener('click', () => {
         currentGroupBy = currentGroupBy === 'project' ? 'none' : 'project';
         groupByLabel.textContent = currentGroupBy === 'project' ? 'Projects' : 'Timeline';
+        savedScrollTop = 0;
         fetchAndRenderHistory();
     });
 
@@ -479,8 +501,19 @@ function ensureHistoryContainer() {
         else currentFilter = 'all';
 
         filterLabel.textContent = currentFilter.charAt(0).toUpperCase() + currentFilter.slice(1);
+        savedScrollTop = 0;
         fetchAndRenderHistory();
     });
+
+    // 绑定关闭按钮
+    const closeBtn = historyContainer.querySelector('#leviosa-history-close-btn');
+    if (closeBtn) {
+        closeBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleHistoryView(false);
+        });
+    }
 
     // 绑定刷新按钮
     const refreshBtn = historyContainer.querySelector('#leviosa-refresh-btn');
@@ -490,11 +523,18 @@ function ensureHistoryContainer() {
 
     // 绑定 30 天自动归档巡检与执行按钮
     const autoArchiveBtn = historyContainer.querySelector('#leviosa-auto-archive-btn');
-    const autoArchiveLabel = historyContainer.querySelector('#leviosa-auto-archive-label');
     if (autoArchiveBtn) {
+        const defaultAutoArchiveTitle = autoArchiveBtn.title;
+        const resetAutoArchiveBtn = () => {
+            autoArchiveBtn.title = defaultAutoArchiveTitle;
+            autoArchiveBtn.classList.remove('animate-pulse');
+            autoArchiveBtn.disabled = false;
+        };
+
         autoArchiveBtn.addEventListener('click', async () => {
             autoArchiveBtn.disabled = true;
-            autoArchiveLabel.textContent = 'Scanning...';
+            autoArchiveBtn.title = 'Scanning...';
+            autoArchiveBtn.classList.add('animate-pulse');
 
             const pathMatch = window.location.pathname.match(/\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
             const currUuid = pathMatch ? pathMatch[1] : '';
@@ -509,8 +549,7 @@ function ensureHistoryContainer() {
 
                 if (!scanData.success) {
                     window.alert('自动归档巡检失败: ' + (scanData.error || '未知错误'));
-                    autoArchiveLabel.textContent = 'Auto Archive';
-                    autoArchiveBtn.disabled = false;
+                    resetAutoArchiveBtn();
                     return;
                 }
 
@@ -520,8 +559,7 @@ function ensureHistoryContainer() {
                 const lockedCount = lockedSkipped.length;
 
                 if (s1.length === 0 && s2.length === 0) {
-                    autoArchiveLabel.textContent = 'Auto Archive';
-                    autoArchiveBtn.disabled = false;
+                    resetAutoArchiveBtn();
                     window.alert(
                         '30 天自动归档巡检完成：当前没有需要自动浅归档或深归档的空闲会话。' +
                         (lockedCount > 0 ? `\n（已自动豁免 ${lockedCount} 个关联活跃看板任务的会话）` : '')
@@ -557,12 +595,11 @@ function ensureHistoryContainer() {
 
                 const confirmed = window.confirm(dialogLines.join('\n'));
                 if (!confirmed) {
-                    autoArchiveLabel.textContent = 'Auto Archive';
-                    autoArchiveBtn.disabled = false;
+                    resetAutoArchiveBtn();
                     return;
                 }
 
-                autoArchiveLabel.textContent = 'Archiving...';
+                autoArchiveBtn.title = 'Archiving...';
                 const execRes = await fetch(`${API_BASE}?action=auto_lifecycle&force=true&nocache=1${currParam}`);
                 const execData = await execRes.json();
 
@@ -577,10 +614,10 @@ function ensureHistoryContainer() {
                     if (uuidsToSync.length > 0) {
                         await syncConversationArchivedAnnotations(uuidsToSync, true);
                     }
-                    autoArchiveLabel.textContent = 'Archived!';
+                    autoArchiveBtn.classList.remove('animate-pulse');
+                    autoArchiveBtn.title = 'Archived!';
                     setTimeout(() => {
-                        autoArchiveLabel.textContent = 'Auto Archive';
-                        autoArchiveBtn.disabled = false;
+                        resetAutoArchiveBtn();
                     }, 1500);
                     await fetchAndRenderHistory();
                     const errs = Array.isArray(execData.errors) ? execData.errors : [];
@@ -589,13 +626,11 @@ function ensureHistoryContainer() {
                     }
                 } else {
                     window.alert('自动归档执行失败: ' + (execData.error || '未知错误'));
-                    autoArchiveLabel.textContent = 'Auto Archive';
-                    autoArchiveBtn.disabled = false;
+                    resetAutoArchiveBtn();
                 }
             } catch (err) {
                 window.alert('自动归档请求失败: ' + err.message);
-                autoArchiveLabel.textContent = 'Auto Archive';
-                autoArchiveBtn.disabled = false;
+                resetAutoArchiveBtn();
             }
         });
     }
@@ -795,71 +830,89 @@ function attachBoundsObservers() {
     }
 }
 
-/**
- * 切换中央主视图显示/隐藏
+/*
+ * [Performance Optimization - Task history_view_dom_unmount_160]
+ * 1. Problem: Keeping #leviosa-history-list mounted while #leviosa-history-view is display:none
+ *    retained ~8,300 hidden DOM nodes and row event-listener closures in memory, adding needless
+ *    GC pressure and style/layout invalidation overhead whenever the panel was closed.
+ * 2. Method: On close, record scrollTop (only on open->close transitions), hide the view, detach
+ *    bounds observers, and idempotently clear #leviosa-history-list (replaceChildren() guarded by
+ *    a non-empty child check). Preserve in-memory data cache (lastHistoryData, lastHistoryCacheKey),
+ *    filters, search query, and collapse Sets. On reopen, synchronously re-render from cache and
+ *    restore scrollTop with 0 redundant fetches when cache is valid and clean. Track background
+ *    invalidations (leviosa:collection-changed) and in-flight async fetches with isHistoryDataDirty,
+ *    dataDirtyVersion, and latestFetchSeq so closed views never repopulate list DOM.
+ * 3. Caveat: Always read scrollTop BEFORE setting display:none or clearing children; keep
+ *    #leviosa-sticky-header and #leviosa-history-counter mounted so counter updates stay safe
+ *    while closed; guard every DOM/class/style write for strict idempotency.
  */
-export function toggleHistoryView(forceState = null) {
-    isOpen = forceState !== null ? forceState : !isOpen;
-
-    const customBtn = document.getElementById('leviosa-history-button');
-
-    if (isOpen) {
-        updateBounds();
-        historyContainer.style.display = 'flex';
-        if (customBtn) {
-            customBtn.classList.remove('bg-transparent', 'text-secondary-foreground');
-            customBtn.classList.add('bg-sidebar-secondary', 'text-foreground', 'font-medium');
-        }
-        attachBoundsObservers();
-        fetchAndRenderHistory();
-
-        // 异步静默触发后台空白孤岛草稿清理（非阻塞，解耦渲染展示）
-        fetch(`${API_BASE}?action=cleanup_empty`).catch(() => {});
-    } else {
-        if (historyContainer) historyContainer.style.display = 'none';
-        if (customBtn) {
-            customBtn.classList.remove('bg-sidebar-secondary', 'text-foreground', 'font-medium');
-            customBtn.classList.add('bg-transparent', 'text-secondary-foreground');
-        }
-        detachBoundsObservers();
-    }
+function getHistoryCacheKey() {
+    return `${currentFilter}\0${currentGroupBy}\0${searchQuery}`;
 }
 
-/**
- * 获取并渲染会话列表
- */
-async function fetchAndRenderHistory() {
+function markHistoryDataDirty() {
+    dataDirtyVersion += 1;
+    isHistoryDataDirty = true;
+}
+
+function hasListChildren(listEl) {
+    return Boolean(listEl && (listEl.firstChild || (listEl.childNodes && listEl.childNodes.length > 0)));
+}
+
+function unmountHistoryList() {
     if (!historyContainer) return;
     const listEl = historyContainer.querySelector('#leviosa-history-list');
-
-    try {
-        const url = `${API_BASE}?action=list&nocache=1&filter=${encodeURIComponent(currentFilter)}&search=${encodeURIComponent(searchQuery)}&groupBy=${encodeURIComponent(currentGroupBy)}`;
-        const res = await fetch(url);
-        const data = await res.json();
-
-        if (!data.success) {
-            listEl.innerHTML = `<div class="p-6 text-center text-sm text-destructive">加载失败: ${data.error}</div>`;
-            return;
+    if (listEl && hasListChildren(listEl)) {
+        if (typeof listEl.replaceChildren === 'function') {
+            listEl.replaceChildren();
+        } else {
+            listEl.innerHTML = '';
         }
-
-        lastHistoryData = data;
-        renderHistoryList(data);
-    } catch (err) {
-        listEl.innerHTML = `<div class="p-6 text-center text-sm text-destructive">请求异常: ${err.message}</div>`;
     }
 }
 
-/**
- * 基于缓存/最新数据同步渲染列表 DOM 与绑定事件（折叠展开切换无网络闪烁）
- */
-function renderHistoryList(data) {
-    if (!historyContainer || !data) return;
-    const listEl = historyContainer.querySelector('#leviosa-history-list');
-    const counterEl = historyContainer.querySelector('#leviosa-history-counter');
+function restoreScrollTop() {
+    if (!historyContainer) return;
+    let targetScrollTop = savedScrollTop > 0 ? savedScrollTop : 0;
+    if (historyContainer.scrollHeight > 0 && historyContainer.clientHeight > 0) {
+        const maxScrollTop = Math.max(0, historyContainer.scrollHeight - historyContainer.clientHeight);
+        if (targetScrollTop > maxScrollTop) {
+            targetScrollTop = maxScrollTop;
+        }
+    }
+    if (historyContainer.scrollTop !== targetScrollTop) {
+        historyContainer.scrollTop = targetScrollTop;
+    }
+}
 
-    const totalActive = data.groups 
+function syncSidebarButtonState(customBtn, active) {
+    if (!customBtn || !customBtn.classList) return;
+    const addClasses = active
+        ? ['bg-sidebar-secondary', 'text-foreground', 'font-medium']
+        : ['bg-transparent', 'text-secondary-foreground'];
+    const removeClasses = active
+        ? ['bg-transparent', 'text-secondary-foreground']
+        : ['bg-sidebar-secondary', 'text-foreground', 'font-medium'];
+    for (const cls of removeClasses) {
+        if (customBtn.classList.contains(cls)) {
+            customBtn.classList.remove(cls);
+        }
+    }
+    for (const cls of addClasses) {
+        if (!customBtn.classList.contains(cls)) {
+            customBtn.classList.add(cls);
+        }
+    }
+}
+
+function updateHistoryCounter(data) {
+    if (!historyContainer || !data) return;
+    const counterEl = historyContainer.querySelector('#leviosa-history-counter');
+    if (!counterEl) return;
+
+    const totalActive = data.groups
         ? data.groups.reduce((sum, g) => sum + g.conversations.filter(c => !c.archived).length, 0)
-        : data.items.filter(c => !c.archived).length;
+        : (data.items ? data.items.filter(c => !c.archived).length : 0);
     const displayTotal = currentFilter === 'archived' ? data.total : totalActive;
     const totalSubagents = data.totalSubagents || 0;
     const totalCold = data.totalColdArchived || 0;
@@ -875,12 +928,127 @@ function renderHistoryList(data) {
     const subagentTooltip = subagentTooltipParts.length > 0
         ? `Verified subagents: ${totalSubagents} (${subagentTooltipParts.join(', ')})`
         : `Verified subagents: ${totalSubagents}`;
-    counterEl.title = ghostSubagents > 0 && totalSubagents === 0
+    const nextTitle = ghostSubagents > 0 && totalSubagents === 0
         ? `${ghostSubagents} ghost subagent SQLite row(s) excluded`
         : '';
-    counterEl.innerHTML = `Total: <strong class="text-foreground">${displayTotal}</strong> conversations${totalCold > 0 ? ` <span class="text-muted-foreground/80 font-normal">(+${totalCold} cold)</span>` : ''}${totalSubagents > 0 ? ` <span class="text-muted-foreground/80 font-normal" title="${escapeHtml(subagentTooltip)}">(+${totalSubagents} subagents)</span>` : ''} (${data.groups.length} projects)`;
+    if (counterEl.title !== nextTitle) {
+        counterEl.title = nextTitle;
+    }
+    const groupCount = data.groups ? data.groups.length : 0;
+    const nextHtml = `Total: <strong class="text-foreground">${displayTotal}</strong> conversations${totalCold > 0 ? ` <span class="text-muted-foreground/80 font-normal">(+${totalCold} cold)</span>` : ''}${totalSubagents > 0 ? ` <span class="text-muted-foreground/80 font-normal" title="${escapeHtml(subagentTooltip)}">(+${totalSubagents} subagents)</span>` : ''} (${groupCount} projects)`;
+    if (counterEl.innerHTML !== nextHtml) {
+        counterEl.innerHTML = nextHtml;
+    }
+}
+
+/**
+ * 切换中央主视图显示/隐藏
+ */
+export function toggleHistoryView(forceState = null) {
+    const wasOpen = isOpen;
+    isOpen = forceState !== null ? forceState : !isOpen;
+
+    const customBtn = document.getElementById('leviosa-history-button');
+
+    if (isOpen) {
+        if (!historyContainer) return;
+        updateBounds();
+        setStyleIfChanged(historyContainer, 'display', 'flex');
+        syncSidebarButtonState(customBtn, true);
+        attachBoundsObservers();
+
+        const listEl = historyContainer.querySelector('#leviosa-history-list');
+        const hasMountedList = hasListChildren(listEl);
+        const hasMatchingCache = Boolean(lastHistoryData && lastHistoryCacheKey === getHistoryCacheKey());
+        const shouldFetch = !hasMatchingCache || isHistoryDataDirty;
+
+        if (hasMatchingCache && !hasMountedList) {
+            renderHistoryList(lastHistoryData);
+            restoreScrollTop();
+        }
+
+        if (shouldFetch) {
+            fetchAndRenderHistory({ restoreScroll: !hasMatchingCache });
+            // 异步静默触发后台空白孤岛草稿清理（非阻塞，解耦渲染展示）
+            if (!wasOpen) {
+                fetch(`${API_BASE}?action=cleanup_empty`).catch(() => {});
+            }
+        }
+    } else {
+        if (wasOpen && historyContainer) {
+            savedScrollTop = Number.isFinite(historyContainer.scrollTop) ? historyContainer.scrollTop : 0;
+        }
+        if (historyContainer) {
+            setStyleIfChanged(historyContainer, 'display', 'none');
+        }
+        syncSidebarButtonState(customBtn, false);
+        detachBoundsObservers();
+        unmountHistoryList();
+    }
+}
+
+/**
+ * 获取并渲染会话列表
+ */
+async function fetchAndRenderHistory({ restoreScroll = false } = {}) {
+    if (!historyContainer) return;
+    const listEl = historyContainer.querySelector('#leviosa-history-list');
+    const reqSeq = ++latestFetchSeq;
+    const reqCacheKey = getHistoryCacheKey();
+    const reqDirtyVersion = dataDirtyVersion;
+
+    try {
+        const url = `${API_BASE}?action=list&nocache=1&filter=${encodeURIComponent(currentFilter)}&search=${encodeURIComponent(searchQuery)}&groupBy=${encodeURIComponent(currentGroupBy)}`;
+        const res = await fetch(url);
+        const data = await res.json();
+
+        // 丢弃过期的并发请求响应（防止旧筛选/旧搜索结果覆盖新状态）
+        if (reqSeq !== latestFetchSeq) return;
+
+        if (!data.success) {
+            if (isOpen && listEl) {
+                listEl.innerHTML = `<div class="p-6 text-center text-sm text-destructive">加载失败: ${data.error}</div>`;
+            }
+            return;
+        }
+
+        if (reqCacheKey !== getHistoryCacheKey()) {
+            return;
+        }
+
+        const invalidatedInFlight = reqDirtyVersion !== dataDirtyVersion;
+        lastHistoryData = data;
+        lastHistoryCacheKey = reqCacheKey;
+        isHistoryDataDirty = invalidatedInFlight;
+        updateHistoryCounter(data);
+
+        // 面板已关闭：仅更新内存缓存与计数，严禁重新挂载上千个列表 DOM 节点
+        if (!isOpen) return;
+
+        renderHistoryList(data);
+        if (restoreScroll) {
+            restoreScrollTop();
+        }
+    } catch (err) {
+        if (reqSeq !== latestFetchSeq) return;
+        if (isOpen && listEl) {
+            listEl.innerHTML = `<div class="p-6 text-center text-sm text-destructive">请求异常: ${err.message}</div>`;
+        }
+    }
+}
+
+/**
+ * 基于缓存/最新数据同步渲染列表 DOM 与绑定事件（折叠展开切换无网络闪烁）
+ */
+function renderHistoryList(data) {
+    if (!historyContainer || !data || !isOpen) return;
+    const listEl = historyContainer.querySelector('#leviosa-history-list');
+    if (!listEl) return;
+
+    updateHistoryCounter(data);
 
     if (data.total === 0) {
+        savedScrollTop = 0;
         listEl.innerHTML = `
             <div class="py-16 text-center flex flex-col items-center justify-center gap-2 text-muted-foreground select-none">
                 <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="opacity-40">
@@ -1452,6 +1620,9 @@ function navigateToConversation(convoId) {
  * 全局事件监听：协同原生导航关闭历史大厅
  */
 function setupGlobalEventListeners() {
+    if (globalListenersBound) return;
+    globalListenersBound = true;
+
     // 监听键盘 Esc 关闭
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && isOpen) {
@@ -1474,4 +1645,18 @@ function setupGlobalEventListeners() {
             toggleHistoryView(false);
         }
     }, true);
+
+    // 监听外部归档/删除/集合变更事件：关闭态仅标记缓存失效，严禁重建列表 DOM
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('leviosa:collection-changed', (e) => {
+            const detail = e && e.detail ? e.detail : null;
+            if (detail && detail.source === 'history_view') return;
+            if (detail && detail.source === 'collection_panel' && !detail.removedUuid && !detail.reason) return;
+
+            markHistoryDataDirty();
+            if (isOpen) {
+                fetchAndRenderHistory();
+            }
+        });
+    }
 }
